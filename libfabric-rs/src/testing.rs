@@ -23,10 +23,51 @@ pub(crate) fn with_ep_stack<F>(av_attr: &AvAttr, mut f: F)
 where
     F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_>),
 {
+    walk(av_attr, 0, &mut f);
+}
+
+/// Like [`with_ep_stack`], but the provider list is queried WITH an
+/// `FI_RMA | FI_ATOMICS` capability hint (hintless tcp;ofi_rxm records
+/// do not advertise FI_ATOMICS — the caps-hinted query does), so the
+/// endpoints the RMA/atomic unit tests probe advertise the ops. Panics
+/// when no provider can build the stack with those capabilities.
+pub(crate) fn with_rma_stack<F>(mut f: F)
+where
+    F: FnMut(&Ep<'_, '_, '_, '_>),
+{
+    let need = (fi_sys::bindings::FI_RMA | fi_sys::bindings::FI_ATOMICS) as u64;
+    let list = FabricInfo::get_with_caps(
+        (fi_sys::bindings::FI_MSG | fi_sys::bindings::FI_TAGGED) as u64 | need,
+    )
+    .expect("caps-hinted fi_getinfo failed");
+    walk_list(
+        &list,
+        &AvAttr::new(),
+        need,
+        &mut |_dom, _av, _tx, _rx, ep| f(ep),
+    );
+}
+
+fn walk<F>(av_attr: &AvAttr, need_caps: u64, f: &mut F)
+where
+    F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_>),
+{
     let list = FabricInfo::get().expect("fi_getinfo failed");
+    walk_list(&list, av_attr, need_caps, f);
+}
+
+fn walk_list<F>(list: &FabricInfo, av_attr: &AvAttr, need_caps: u64, f: &mut F)
+where
+    F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_>),
+{
     let mut last: Option<String> = None;
+    let mut matched = 0usize;
     for info in list.iter() {
-        match try_stack(&info, av_attr, &mut f) {
+        if info.caps() & need_caps != need_caps {
+            continue;
+        }
+        matched += 1;
+        match try_stack(&info, av_attr, f) {
             Ok(()) => return,
             Err(e) => {
                 eprintln!(
@@ -40,8 +81,17 @@ where
     }
     panic!(
         "no enumerated provider could build the \
-         fabric/domain/av/tx-rx-cq/endpoint stack: {}",
-        last.expect("empty provider list")
+         fabric/domain/av/tx-rx-cq/endpoint stack{}: {}",
+        if need_caps != 0 {
+            " with FI_RMA|FI_ATOMICS caps"
+        } else {
+            ""
+        },
+        match (matched, last) {
+            (0, _) => "no provider advertised the required caps".to_string(),
+            (_, Some(l)) => l,
+            (_, None) => "empty provider list".to_string(),
+        }
     );
 }
 
