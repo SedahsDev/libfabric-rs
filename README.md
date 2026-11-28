@@ -18,8 +18,11 @@ Two layers, per the charter:
 | `fi_getinfo` provider enumeration (`FabricInfo`/`Info`) | done |
 | `fi_fabric` (`Fabric`) | done |
 | `fi_domain` (`Domain`) | done |
-| Endpoints, AVs, CQs, counters, MRs | planned (v1 scope) |
-| Tagged messaging, RMA, atomics (fetch/compare) | planned (v1 scope) |
+| AVs: `fi_av_open`/`insert`/`lookup`/`straddr` (`Av`, FI_AV_MAP/FI_AV_TABLE) | done |
+| CQs: `fi_cq_open`/`fi_cq_read`/`fi_cq_readerr` (`Cq`, typed FI_CQ_FORMAT_TAGGED reader) | done |
+| Endpoints: `fi_endpoint`/`fi_ep_bind`/`fi_enable` (`Ep`, borrow-checked close order) | done |
+| Tagged messaging: `fi_tsend`/`fi_trecv`/`fi_tinject` with context correlation | done |
+| Counters, MRs, RMA, atomics (fetch/compare) | planned (v1 scope) |
 | Scalable endpoints, shared Rx contexts, collectives | planned (v1 scope) |
 | Provider-specific `fi_ext_*` surfaces | out of v1 scope |
 

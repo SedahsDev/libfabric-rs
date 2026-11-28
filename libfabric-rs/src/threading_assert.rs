@@ -23,6 +23,21 @@ mod asserts {
     assert_not_impl_any!(crate::domain::Domain<'static>: Send, Sync);
     assert_not_impl_any!(crate::info::FabricInfo: Send, Sync);
     assert_not_impl_any!(crate::info::Info<'static>: Send, Sync);
+    // Epic 2 surface: the AV/CQ/EP handles are bound by the same
+    // discipline — a CQ's consumer thread and an EP's protocol threads
+    // are the application's FI_THREAD_* contract, not ours.
+    assert_not_impl_any!(crate::av::Av<'static>: Send, Sync);
+    assert_not_impl_any!(crate::cq::Cq<'static>: Send, Sync);
+    assert_not_impl_any!(
+        crate::ep::Ep<'static, 'static, 'static, 'static>: Send,
+        Sync
+    );
+
+    // POD values copied out of libfabric carry no handle, but they do
+    // carry raw pointers (op_context, buf, err_data), so the type
+    // system already holds them !Send + !Sync — no override here.
+    assert_not_impl_any!(crate::cq::TaggedEntry: Send, Sync);
+    assert_not_impl_any!(crate::cq::CqErrEntry: Send, Sync);
 
     // Error is a plain negative-errno value: thread-safe by construction.
     assert_impl_all!(crate::error::Error: Send, Sync);
