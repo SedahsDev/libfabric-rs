@@ -20,10 +20,14 @@
 //!   [`Domain::endpoint_cntr`](libfabric_rs::domain::Domain::endpoint_cntr)
 //!   (TX counter `FI_SEND`, RX counter `FI_RECV`). Posts N receives,
 //!   sends N messages alternating PE0's two endpoint addresses.
-//! - **PE0 (ponger)**: TWO endpoints sharing ONE srx, ONE TX counter
-//!   and ONE RX counter (via
+//! - **PE0 (ponger)**: TWO endpoints sharing ONE srx (via
 //!   [`Domain::endpoint_cntr_srx`](libfabric_rs::domain::Domain::endpoint_cntr_srx))
-//!   — the multi-endpoint binds this epic exists for. Posts its N
+//!   with PER-ENDPOINT TX/RX CQ pairs and TX/RX counter pairs — the
+//!   multi-endpoint binds this epic exists for, and per-endpoint
+//!   observation: a shared CQ or counter would prove only "N
+//!   completions somewhere", but each endpoint's own counters
+//!   reaching N/2 (and each own CQ drained with the tag sets matching
+//!   PE1's alternation) OBSERVE the srx dispatch. Posts its N
 //!   receives on the SRX (`Srx::trecv`), so each message PE1 sends to
 //!   EITHER endpoint consumes a buffer from the shared queue and
 //!   completes into the receiving endpoint's RX CQ.
@@ -34,9 +38,10 @@
 //! counters fired, purely to verify payloads/tags (a counter cannot
 //! carry data — the crate docs state that trade honestly).
 //!
-//! Leg sequence: PE1 sends N (PE1's TX counter reaches N) → PE0's
-//! shared RX counter reaches N → PE0 replies N from alternating
-//! endpoints (PE0's shared TX counter reaches N) → PE1's RX counter
+//! Leg sequence: PE1 sends N, alternating PE0's two endpoints
+//! (PE1's TX counter reaches N) → each of PE0's per-endpoint RX
+//! counters reaches N/2 → PE0 replies N from alternating endpoints
+//! (each per-endpoint TX counter reaches N/2) → PE1's RX counter
 //! reaches N. The parent asserts both children exit 0.
 
 use libfabric_rs::{
@@ -312,9 +317,10 @@ fn pinger() -> Result<(), Fail> {
     Ok(())
 }
 
-/// PE0: TWO endpoints sharing one srx, one TX counter and one RX
-/// counter — the multi-endpoint binds. Receives land through the
-/// shared queue; replies go back from alternating endpoints.
+/// PE0: TWO endpoints sharing one srx, each endpoint with its own
+/// TX/RX CQ pair and TX/RX counter pair — the multi-endpoint binds,
+/// observed per endpoint. Receives land through the shared queue;
+/// replies go back from alternating endpoints.
 fn ponger() -> Result<(), Fail> {
     let dir = std::env::var(DIR_ENV)
         .map(Into::into)

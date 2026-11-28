@@ -35,7 +35,7 @@
 //! | `sockets` | `0` | `0` | **works**: multi-ep bind + tagged recv + completion in the receiving ep's CQ, exercised by unit + multi-process tests |
 //! | `tcp;ofi_rxm` | `-FI_ENOSYS` | — | rxm installs `fi_no_srx_context` (its own internal srx lives in the core provider, not the app surface) |
 //! | `tcp` | `0` | `-FI_EINVAL` | tcp RDM eps always create their *own* internal srx (xnet_rdm.c); the app srx is meant for `FI_EP_MSG` endpoints, which need the EQ/CM surface this crate has not wrapped |
-//! | `shm` | `0` | `-FI_EINVAL` | `smr_srx_context` serves only `FI_PEER` srx: the `rx_attr` path (op_flags without `FI_PEER`) returns `-FI_EINVAL` — an error, not a fault. NULL `attr` DOES segfault (`attr->op_flags` dereference, probed: tcp and shm exit 139) — which is why [`Domain::srx_context`] forwards the info's non-NULL `rx_attr` and never NULL. |
+//! | `shm` | `-FI_EINVAL` | not reached | `smr_srx_context` serves only `FI_PEER` srx: the `rx_attr` path (op_flags without `FI_PEER`) returns `-FI_EINVAL` at OPEN — an error, not a fault; the bind is never reached. NULL `attr` DOES segfault (`attr->op_flags` dereference, probed: tcp and shm exit 139) — which is why [`Domain::srx_context`] forwards the info's non-NULL `rx_attr` and never NULL. |
 //!
 //! The `shm` cell is an ERROR the wrapper surfaces, not a crash: a
 //! NULL `attr` segfaults (`attr->op_flags`, tcp and shm both, probed),
@@ -87,9 +87,8 @@ impl<'d> Domain<'d> {
     /// srx's).
     ///
     /// See the [module docs](crate::srx) for the probed provider
-    /// matrix — in particular, **do not call this on a `shm`
-    /// domain**: the 1.22.0 provider crashes on the application
-    /// path.
+    /// matrix — `shm` surfaces `-FI_EINVAL` here (an error the
+    /// caller handles, not a fault).
     pub fn srx_context(&'d self, info: &Info<'_>) -> Result<Srx<'d>, Error> {
         let mut fid: *mut fi_sys::bindings::fid_ep = std::ptr::null_mut();
         // SAFETY: `self.fid` is a live domain handle (borrowed for
@@ -203,8 +202,8 @@ mod tests {
     /// The probed srx provider matrix, asserted per provider name:
     /// sockets opens + binds + exchanges; tcp opens but refuses the
     /// RDM-ep bind (`-FI_EINVAL`); tcp;ofi_rxm returns `-FI_ENOSYS`
-    /// at open. `shm` is deliberately never given the call (probed:
-    /// the application path crashes) and prints a diagnostic instead.
+    /// at open; `shm` returns `-FI_EINVAL` at open (probed; asserted
+    /// by name, legs counted).
     ///
     /// Gate discipline: every enumerated provider is probed and its
     /// probed result asserted by name; if a matrix provider is absent
