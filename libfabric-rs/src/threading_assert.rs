@@ -29,7 +29,7 @@ mod asserts {
     assert_not_impl_any!(crate::av::Av<'static>: Send, Sync);
     assert_not_impl_any!(crate::cq::Cq<'static>: Send, Sync);
     assert_not_impl_any!(
-        crate::ep::Ep<'static, 'static, 'static, 'static, 'static, 'static>: Send,
+        crate::ep::Ep<'static, 'static, 'static, 'static, 'static, 'static, 'static>: Send,
         Sync
     );
     // Epic 3 surface: an MR is an object handle in the same domain —
@@ -49,6 +49,23 @@ mod asserts {
     assert_not_impl_any!(crate::sep::ScalableEp<'static, 'static>: Send, Sync);
     assert_not_impl_any!(crate::sep::SepTx<'static, 'static, 'static, 'static>: Send, Sync);
     assert_not_impl_any!(crate::sep::SepRx<'static, 'static, 'static, 'static>: Send, Sync);
+    // Epic 5 surface: the collective join path adds three handles —
+    // the EQ (whose consuming thread is an FI_THREAD_* contract, the
+    // same reasoning as the CQ), the AV set (a membership object
+    // owned by the AV's domain — group edits race exactly like AV
+    // inserts) and the joined group handle Mc (owned by the endpoint
+    // that joined; the collective group's progress is coordinated by
+    // the provider, not by a thread-safe handle here).
+    assert_not_impl_any!(crate::eq::Eq<'static>: Send, Sync);
+    assert_not_impl_any!(crate::coll::AvSet<'static, 'static>: Send, Sync);
+    assert_not_impl_any!(crate::coll::Mc<'static>: Send, Sync);
+    // The join-capable endpoint wrapper: carries the (already
+    // pinned) Ep, so it is !Send/!Sync automatically — pinned
+    // explicitly anyway, same discipline as every handle.
+    assert_not_impl_any!(
+        crate::coll::CollEp<'static, 'static, 'static, 'static, 'static>: Send,
+        Sync
+    );
 
     // POD values copied out of libfabric carry no handle, but they do
     // carry raw pointers (op_context, buf, err_data), so the type

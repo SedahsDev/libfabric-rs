@@ -12,12 +12,19 @@
 //! and reads, `fi_write`/`fi_read`/`fi_inject_write`) and [`atomic`]
 //! (remote atomics, `fi_atomic`/`fi_fetch_atomic`/
 //! `fi_compare_atomic` + validity probes), [`cntr`] (completion
-//! counters, `fi_cntr_open`/`fi_cntr_add`/`fi_cntr_set`/
+//! counters (`fi_cntr_open`/`fi_cntr_add`/`fi_cntr_set`/
 //! `fi_cntr_read`/`fi_cntr_wait`), [`srx`] (shared receive contexts,
 //! `fi_srx_context`, one receive queue for many endpoints) and
 //! [`sep`] (scalable endpoints, `fi_scalable_ep` +
-//! `fi_tx_context`/`fi_rx_context` + `fi_rx_addr` addressing). Later
-//! PRs add the rest of the charter's v1 scope.
+//! `fi_tx_context`/`fi_rx_context` + `fi_rx_addr` addressing). Epic 5
+//! adds [`coll`] (fabric collectives: `fi_query_collective`, the
+//! AV-set membership object, the `fi_join_collective` lifecycle and
+//! the barrier/broadcast/allreduce/... operations on the joined
+//! endpoint — implemented on 1.22.0 by `tcp;ofi_rxm` stacks built
+//! from `FI_COLLECTIVE`-caps info, every other installed provider
+//! answers `-FI_ENOSYS`; see the `coll` module docs for the probed
+//! matrix) and [`eq`] (event queues, the EQ the join contract
+//! requires). Later PRs add the rest of the charter's v1 scope.
 //!
 //! # Born LLM-generated
 //!
@@ -89,7 +96,7 @@
 //! // must not compile (the 'static outlives every borrow Ep holds).
 //! use libfabric_rs::ep::Ep;
 //! fn assert_sync<T: Sync>() {}
-//! assert_sync::<Ep<'static, 'static, 'static, 'static, 'static, 'static>>();
+//! assert_sync::<Ep<'static, 'static, 'static, 'static, 'static, 'static, 'static>>();
 //! ```
 //!
 //! ```compile_fail
@@ -128,6 +135,64 @@
 //! assert_send::<ScalableEp<'static, 'static>>();
 //! ```
 //!
+//! ```compile_fail
+//! // Eq is pinned !Send: moving it to another thread via safe code
+//! // must not compile (which thread pumps the EQ is the
+//! // application's FI_THREAD_* contract, exactly like the CQ).
+//! use libfabric_rs::eq::Eq;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<Eq<'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // AvSet is pinned !Sync: sharing it across threads via safe code
+//! // must not compile (membership edits race exactly like AV
+//! // inserts — the FI_THREAD_* contract is the application's).
+//! use libfabric_rs::coll::AvSet;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<AvSet<'static, 'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // Mc is pinned !Send: moving a joined collective group to another
+//! // thread via safe code must not compile (the group's progress is
+//! // coordinated by the provider; issuing group ops from several
+//! // threads is an FI_THREAD_* contract, not a wrapper promise).
+//! use libfabric_rs::coll::Mc;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<Mc<'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // CollEp is pinned !Send: the join-capable endpoint carries the
+//! // wrapped Ep (itself !Send), so safe code must not move it
+//! // across threads either.
+//! use libfabric_rs::coll::CollEp;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<CollEp<'static, 'static, 'static, 'static, 'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // The join is unreachable on a plain Ep: `join_collective` lives
+//! // on CollEp, the ONLY type Domain::endpoint_coll produces (it
+//! // binds the EQ before enable — a join on an EQ-less caps ep is
+//! // accepted by 1.22.0 and the first progress pump segfaults,
+//! // probes/epic5_fix_probe.c cell N1 — so the wrapper makes it a
+//! // type error, not a runtime check).
+//! use libfabric_rs::coll::AvSet;
+//! use libfabric_rs::ep::Ep;
+//! use libfabric_rs::FiAddr;
+//! use std::os::raw::c_void;
+//! fn join_plain_ep(
+//!     ep: &Ep<'_, '_, '_, '_, '_, '_, '_>,
+//!     set: &AvSet<'_, '_>,
+//!     coll_addr: FiAddr,
+//!     context: *mut c_void,
+//! ) {
+//!     let _ = ep.join_collective(coll_addr, set, context);
+//! }
+//! ```
+//!
 //! # Completion semantics (honest docs, no papering over)
 //!
 //! libfabric is request/CQ-based, unlike UCX's status-return calls: data
@@ -152,8 +217,14 @@
 //! bound TX CQ with the posted `context` pointer (a READ and every
 //! fetching/comparing atomic are transmit-side requests — their
 //! result buffers are written lazily and trustworthy only after the
-//! completion is read); `inject_write` produces **no** send completion,
-//! exactly like `tinject`. The memory-region ([`mr::Mr`]) and
+//! completion is READ from the bound TX CQ); `inject_write` produces
+//! **no** send completion, exactly like `tinject`. The Epic 5
+//! collective operations follow
+//! the same discipline with one probed quirk: every collective
+//! completion ([`coll`] barrier/barrier2/broadcast/allreduce/
+//! allgather, `tcp;ofi_rxm` 1.22.0) surfaced in the bound **TX** CQ
+//! — none in the RX CQ — and the join itself completes as an EQ
+//! event ([`eq`]), not a CQ entry. The memory-region ([`mr::Mr`]) and
 //! addressing ([`rma`]) docs state the `remote_addr` + `mr_key` model
 //! and the per-provider `mr_mode` conventions.
 //!
@@ -166,9 +237,11 @@
 pub mod atomic;
 pub mod av;
 pub mod cntr;
+pub mod coll;
 pub mod cq;
 pub mod domain;
 pub mod ep;
+pub mod eq;
 pub mod error;
 pub mod fabric;
 pub mod info;
@@ -186,9 +259,13 @@ mod testing;
 pub use atomic::{AtomicElem, AtomicOp, CompareAtomicOp, FetchAtomicOp};
 pub use av::{Av, AvAttr, AvType, FiAddr, FI_ADDR_NOTAVAIL, FI_ADDR_UNSPEC};
 pub use cntr::{Cntr, CntrAttr, CntrEvents, CntrWait};
+pub use coll::{
+    AvSet, AvSetAttr, CollAttr, CollDataOp, CollEp, CollQuery, Mc, QueryDatatype, QueryOp, ReduceOp,
+};
 pub use cq::{Cq, CqAttr, CqErrEntry, CqFormat, TaggedEntry};
 pub use domain::Domain;
 pub use ep::Ep;
+pub use eq::{Eq, EqAttr, EqEntry, EqErrEntry, EqEvent, EqWait};
 pub use error::Error;
 pub use fabric::Fabric;
 pub use info::{FabricInfo, Info};

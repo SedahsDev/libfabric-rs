@@ -29,7 +29,8 @@ Two layers, per the charter:
 | Counters: `fi_cntr_open` + add/set/read/readerr/wait (`Cntr`, threshold semantics, multi-ep binding) | done |
 | Shared Rx contexts: `fi_srx_context` + `Srx::trecv` (one queue bound to many endpoints, probed provider matrix) | done |
 | Scalable endpoints: `fi_scalable_ep` + `fi_tx_context`/`fi_rx_context` + `fi_rx_addr` addressing (probed matrix; live on `sockets`) | done |
-| Collectives | planned (v1 scope) |
+| Event queues: `fi_eq_open`/`fi_eq_read`/`fi_eq_readerr` (`Eq`, polling reads — the join contract's EQ) | done |
+| Collectives: `fi_query_collective` (typed op/datatype inputs, fi_collective(3)) + AV sets (`fi_av_set` + membership ops) + `fi_join_collective` → `Mc` (on `CollEp`, the `endpoint_coll` type that binds the EQ) + `barrier`/`barrier2`/`broadcast`/`allreduce`/`allgather`/`scatter`/`alltoall`/`reduce`/`reduce_scatter`/`gather` (typed i64/u64) | done — **works on `tcp;ofi_rxm` stacks built from `FI_COLLECTIVE`-caps info** (1.22.0 rxm util-coll: barrier/broadcast/allreduce/allgather/scatter implemented, the rest `-FI_ENOSYS`); every other installed provider answers `-FI_ENOSYS` across the query/av_set/group-op surface — the 1.22.0 C-level joins on a cap-less rxm ep and on an EQ-less caps ep are segfaults, not errnos, which the wrapper refuses by construction (`probes/epic5_probe.c`, `probes/epic5_fix_probe.c`) |
 | Provider-specific `fi_ext_*` surfaces | out of v1 scope |
 
 Threading: all object handles are pinned `!Send + !Sync` (compile_fail doctests + a static-assert matrix). libfabric's FI_THREAD_* models are application contracts, not properties a raw wrapper can vouch for — the ucx-rs #235/#48 lesson. Per-model wrappers arrive with their own audited SAFETY docs.

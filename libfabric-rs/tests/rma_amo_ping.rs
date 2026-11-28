@@ -727,7 +727,7 @@ impl LegIo {
     /// can never miss.
     fn ack_and_wait_go(
         &mut self,
-        ep: &Ep<'_, '_, '_, '_, '_, '_>,
+        ep: &Ep<'_, '_, '_, '_, '_, '_, '_>,
         tx: &Cq<'_>,
         rx: &Cq<'_>,
     ) -> Result<(), Fail> {

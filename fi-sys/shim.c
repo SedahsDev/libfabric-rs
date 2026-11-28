@@ -275,3 +275,189 @@ fi_addr_t fi_shim_rx_addr(fi_addr_t fi_addr, int rx_index, int rx_ctx_bits)
 {
     return fi_rx_addr(fi_addr, rx_index, rx_ctx_bits);
 }
+
+/* Epic 5 — fabric collectives + event queues (see shim.h for the
+ * probe evidence behind every contract note). */
+
+int fi_shim_query_collective(struct fid_domain *domain,
+                             enum fi_collective_op coll,
+                             struct fi_collective_attr *attr,
+                             uint64_t flags)
+{
+    return fi_query_collective(domain, coll, attr, flags);
+}
+
+int fi_shim_av_set(struct fid_av *av, struct fi_av_set_attr *attr,
+                   struct fid_av_set **set, void *context)
+{
+    return fi_av_set(av, attr, set, context);
+}
+
+int fi_shim_av_set_insert(struct fid_av_set *set, fi_addr_t addr)
+{
+    return fi_av_set_insert(set, addr);
+}
+
+int fi_shim_av_set_remove(struct fid_av_set *set, fi_addr_t addr)
+{
+    return fi_av_set_remove(set, addr);
+}
+
+int fi_shim_av_set_union(struct fid_av_set *dst, const struct fid_av_set *src)
+{
+    return fi_av_set_union(dst, src);
+}
+
+int fi_shim_av_set_intersect(struct fid_av_set *dst,
+                             const struct fid_av_set *src)
+{
+    return fi_av_set_intersect(dst, src);
+}
+
+int fi_shim_av_set_diff(struct fid_av_set *dst, const struct fid_av_set *src)
+{
+    return fi_av_set_diff(dst, src);
+}
+
+int fi_shim_av_set_addr(struct fid_av_set *set, fi_addr_t *coll_addr)
+{
+    return fi_av_set_addr(set, coll_addr);
+}
+
+int fi_shim_join_collective(struct fid_ep *ep, fi_addr_t coll_addr,
+                            const struct fid_av_set *set, uint64_t flags,
+                            struct fid_mc **mc, void *context)
+{
+    return fi_join_collective(ep, coll_addr, set, flags, mc, context);
+}
+
+fi_addr_t fi_shim_mc_addr(struct fid_mc *mc)
+{
+    return fi_mc_addr(mc);
+}
+
+int fi_shim_eq_open(struct fid_fabric *fabric, struct fi_eq_attr *attr,
+                    struct fid_eq **eq, void *context)
+{
+    return fi_eq_open(fabric, attr, eq, context);
+}
+
+ssize_t fi_shim_eq_read(struct fid_eq *eq, uint32_t *event, void *buf,
+                        size_t len, uint64_t flags)
+{
+    return fi_eq_read(eq, event, buf, len, flags);
+}
+
+ssize_t fi_shim_eq_readerr(struct fid_eq *eq, struct fi_eq_err_entry *buf,
+                           uint64_t flags)
+{
+    return fi_eq_readerr(eq, buf, flags);
+}
+
+/* The collective data ops: the guard the raw 1.22 inlines lack (see
+ * shim.h — every non-collective provider leaves ep->collective NULL,
+ * where the raw inline would deref it). */
+ssize_t fi_shim_barrier(struct fid_ep *ep, fi_addr_t coll_addr, void *context)
+{
+    return ep->collective ? fi_barrier(ep, coll_addr, context)
+                          : (ssize_t) -FI_ENOSYS;
+}
+
+ssize_t fi_shim_barrier2(struct fid_ep *ep, fi_addr_t coll_addr,
+                         uint64_t flags, void *context)
+{
+    return ep->collective ? fi_barrier2(ep, coll_addr, flags, context)
+                          : (ssize_t) -FI_ENOSYS;
+}
+
+ssize_t fi_shim_broadcast(struct fid_ep *ep, void *buf, size_t count,
+                          void *desc, fi_addr_t coll_addr, fi_addr_t root_addr,
+                          enum fi_datatype datatype, uint64_t flags,
+                          void *context)
+{
+    return ep->collective
+        ? fi_broadcast(ep, buf, count, desc, coll_addr, root_addr,
+                       datatype, flags, context)
+        : (ssize_t) -FI_ENOSYS;
+}
+
+ssize_t fi_shim_alltoall(struct fid_ep *ep, const void *buf, size_t count,
+                         void *desc, void *result, void *result_desc,
+                         fi_addr_t coll_addr, enum fi_datatype datatype,
+                         uint64_t flags, void *context)
+{
+    return ep->collective
+        ? fi_alltoall(ep, buf, count, desc, result, result_desc, coll_addr,
+                      datatype, flags, context)
+        : (ssize_t) -FI_ENOSYS;
+}
+
+ssize_t fi_shim_allreduce(struct fid_ep *ep, const void *buf, size_t count,
+                           void *desc, void *result, void *result_desc,
+                           fi_addr_t coll_addr, enum fi_datatype datatype,
+                           enum fi_op op, uint64_t flags, void *context)
+{
+    return ep->collective
+        ? fi_allreduce(ep, buf, count, desc, result, result_desc, coll_addr,
+                       datatype, op, flags, context)
+        : (ssize_t) -FI_ENOSYS;
+}
+
+ssize_t fi_shim_allgather(struct fid_ep *ep, const void *buf, size_t count,
+                          void *desc, void *result, void *result_desc,
+                          fi_addr_t coll_addr, enum fi_datatype datatype,
+                          uint64_t flags, void *context)
+{
+    return ep->collective
+        ? fi_allgather(ep, buf, count, desc, result, result_desc, coll_addr,
+                       datatype, flags, context)
+        : (ssize_t) -FI_ENOSYS;
+}
+
+ssize_t fi_shim_reduce_scatter(struct fid_ep *ep, const void *buf,
+                               size_t count, void *desc, void *result,
+                               void *result_desc, fi_addr_t coll_addr,
+                               enum fi_datatype datatype, enum fi_op op,
+                               uint64_t flags, void *context)
+{
+    return ep->collective
+        ? fi_reduce_scatter(ep, buf, count, desc, result, result_desc,
+                            coll_addr, datatype, op, flags, context)
+        : (ssize_t) -FI_ENOSYS;
+}
+
+ssize_t fi_shim_reduce(struct fid_ep *ep, const void *buf, size_t count,
+                       void *desc, void *result, void *result_desc,
+                       fi_addr_t coll_addr, fi_addr_t root_addr,
+                       enum fi_datatype datatype, enum fi_op op,
+                       uint64_t flags, void *context)
+{
+    return ep->collective
+        ? fi_reduce(ep, buf, count, desc, result, result_desc, coll_addr,
+                    root_addr, datatype, op, flags, context)
+        : (ssize_t) -FI_ENOSYS;
+}
+
+ssize_t fi_shim_scatter(struct fid_ep *ep, const void *buf, size_t count,
+                       void *desc, void *result, void *result_desc,
+                       fi_addr_t coll_addr, fi_addr_t root_addr,
+                       enum fi_datatype datatype, uint64_t flags,
+                       void *context)
+{
+    return ep->collective
+        ? fi_scatter(ep, buf, count, desc, result, result_desc, coll_addr,
+                     root_addr, datatype, flags, context)
+        : (ssize_t) -FI_ENOSYS;
+}
+
+ssize_t fi_shim_gather(struct fid_ep *ep, const void *buf, size_t count,
+                       void *desc, void *result, void *result_desc,
+                       fi_addr_t coll_addr, fi_addr_t root_addr,
+                       enum fi_datatype datatype, uint64_t flags,
+                       void *context)
+{
+    return ep->collective
+        ? fi_gather(ep, buf, count, desc, result, result_desc, coll_addr,
+                    root_addr, datatype, flags, context)
+        : (ssize_t) -FI_ENOSYS;
+}

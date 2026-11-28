@@ -237,4 +237,133 @@ int fi_shim_rx_context(struct fid_ep *ep, int index, struct fi_rx_attr *attr,
  * endpoint's base address. */
 fi_addr_t fi_shim_rx_addr(fi_addr_t fi_addr, int rx_index, int rx_ctx_bits);
 
+/* Epic 5 — fabric collectives (fi_collective.h, fi_av_set(3),
+ * fi_join_collective(3)). All static inlines in the 1.22 headers. */
+
+/* Ask the domain which collective ops it implements and with what
+ * limits: fi_query_collective(). The inline is FI_CHECK_OP-guarded —
+ * safe to call on any domain (returns -FI_ENOSYS when the provider
+ * wires no query_collective). Probed (probes/epic5_probe.c, pass C):
+ * -FI_ENOSYS for every op on tcp, tcp;ofi_rxm (default-view stack),
+ * udp;ofi_rxd, shm, sockets and sm2; on an FI_COLLECTIVE-caps
+ * tcp;ofi_rxm stack (pass D) 0 for FI_BARRIER/FI_BROADCAST/
+ * FI_ALLREDUCE/FI_ALLGATHER/FI_SCATTER, -FI_ENOSYS for the rest. */
+int fi_shim_query_collective(struct fid_domain *domain,
+                             enum fi_collective_op coll,
+                             struct fi_collective_attr *attr,
+                             uint64_t flags);
+
+/* Create an address-vector set (the collective membership object):
+ * fi_av_set(). FI_CHECK_OP-guarded inline — safe on any AV. Probed:
+ * -FI_ENOSYS on every default-view provider; 0 on the
+ * FI_COLLECTIVE-caps tcp;ofi_rxm stack. */
+int fi_shim_av_set(struct fid_av *av, struct fi_av_set_attr *attr,
+                   struct fid_av_set **set, void *context);
+
+/* Membership editing on an AV set: fi_av_set_insert() / _remove() /
+ * _union() / _intersect() / _diff(), and the collective group address
+ * fi_av_set_addr(). The 1.22 inlines deref set->ops UNCHECKED; the
+ * CONTRACT (kept by the Rust wrapper, which only hands out AvSet
+ * values produced by a successful fi_av_set) is that `set` came from
+ * fi_av_set on the same AV. Probed (pass D): all six return 0 on the
+ * FI_COLLECTIVE-caps tcp;ofi_rxm stack. */
+int fi_shim_av_set_insert(struct fid_av_set *set, fi_addr_t addr);
+int fi_shim_av_set_remove(struct fid_av_set *set, fi_addr_t addr);
+int fi_shim_av_set_union(struct fid_av_set *dst,
+                         const struct fid_av_set *src);
+int fi_shim_av_set_intersect(struct fid_av_set *dst,
+                             const struct fid_av_set *src);
+int fi_shim_av_set_diff(struct fid_av_set *dst,
+                        const struct fid_av_set *src);
+int fi_shim_av_set_addr(struct fid_av_set *set, fi_addr_t *coll_addr);
+
+/* Join a collective group: fi_join_collective() (ep->cm->join dispatch
+ * with FI_COLLECTIVE added to flags; the inline fi_join is
+ * FI_CHECK_OP-guarded, so the call itself is safe on any ep).
+ * CONTRACT on `set`: 1.22.0 has NO application-managed join — the
+ * only implementation (util-coll under rxm) derefs a NULL set
+ * (prov/coll/src/coll_coll.c coll_join_collective), and rxm's
+ * rxm_join_coll derefs util_coll_ep on non-FI_COLLECTIVE eps
+ * (prov/rxm/src/rxm_ep.c) — both segfault. The Rust wrapper keeps
+ * this contract by construction (join only on eps built from
+ * FI_COLLECTIVE-caps info, with a non-NULL AvSet); a C caller of this
+ * shim must keep it too. Probed (pass C/D): -FI_ENOSYS everywhere
+ * except the FI_COLLECTIVE-caps tcp;ofi_rxm stack, where the join
+ * completes with FI_JOIN_COMPLETE on the ep's bound EQ. */
+int fi_shim_join_collective(struct fid_ep *ep, fi_addr_t coll_addr,
+                            const struct fid_av_set *set, uint64_t flags,
+                            struct fid_mc **mc, void *context);
+
+/* The collective group address of a joined group: fi_mc_addr(). */
+fi_addr_t fi_shim_mc_addr(struct fid_mc *mc);
+
+/* Epic 5 — event queues (fi_eq.h): the join contract requires an EQ
+ * bound to the endpoint before fi_join_collective (fi_collective(3)),
+ * so the collective surface needs the EQ lifecycle too. Inlines
+ * dispatching through eq->ops / fabric->ops; CONTRACT: valid handles
+ * (the Rust wrapper's borrows keep them). */
+int fi_shim_eq_open(struct fid_fabric *fabric, struct fi_eq_attr *attr,
+                    struct fid_eq **eq, void *context);
+ssize_t fi_shim_eq_read(struct fid_eq *eq, uint32_t *event, void *buf,
+                        size_t len, uint64_t flags);
+ssize_t fi_shim_eq_readerr(struct fid_eq *eq, struct fi_eq_err_entry *buf,
+                           uint64_t flags);
+
+/* Epic 5 — collective data operations on the joined ep
+ * (ep->collective->X dispatch). DEVIATION FROM THE RAW 1.22 INLINES,
+ * deliberate and documented: fi_barrier/fi_broadcast/fi_alltoall/
+ * fi_allreduce/fi_allgather/fi_reduce_scatter/fi_reduce/fi_scatter/
+ * fi_gather deref ep->collective with NO NULL check (only fi_barrier2
+ * and the msg op are FI_CHECK_OP-guarded, and fi_barrier2 with
+ * flags==0 falls through to the unguarded fi_barrier). Every
+ * installed provider without collective support leaves ep->collective
+ * NULL (probed, pass C: tcp, udp;ofi_rxd, shm, sockets, sm2) or wires
+ * the fi_coll_no_* stub table (rxm's default-view eps) — so the raw
+ * inline on this machine is a NULL-deref crash, not an error. These
+ * shims add the guard the header omits and return -FI_ENOSYS, the
+ * same errno the checked 1.22 ops already return for absent
+ * functionality. Probed (pass D): all of barrier/barrier2/broadcast/
+ * allreduce/allgather complete with their completion in the bound TX
+ * CQ on the FI_COLLECTIVE-caps tcp;ofi_rxm stack; alltoall/reduce_
+ * scatter/reduce/gather return -FI_ENOSYS (rxm wires fi_coll_no_*). */
+ssize_t fi_shim_barrier(struct fid_ep *ep, fi_addr_t coll_addr, void *context);
+ssize_t fi_shim_barrier2(struct fid_ep *ep, fi_addr_t coll_addr,
+                         uint64_t flags, void *context);
+ssize_t fi_shim_broadcast(struct fid_ep *ep, void *buf, size_t count,
+                          void *desc, fi_addr_t coll_addr, fi_addr_t root_addr,
+                          enum fi_datatype datatype, uint64_t flags,
+                          void *context);
+ssize_t fi_shim_alltoall(struct fid_ep *ep, const void *buf, size_t count,
+                         void *desc, void *result, void *result_desc,
+                         fi_addr_t coll_addr, enum fi_datatype datatype,
+                         uint64_t flags, void *context);
+ssize_t fi_shim_allreduce(struct fid_ep *ep, const void *buf, size_t count,
+                           void *desc, void *result, void *result_desc,
+                           fi_addr_t coll_addr, enum fi_datatype datatype,
+                           enum fi_op op, uint64_t flags, void *context);
+ssize_t fi_shim_allgather(struct fid_ep *ep, const void *buf, size_t count,
+                          void *desc, void *result, void *result_desc,
+                          fi_addr_t coll_addr, enum fi_datatype datatype,
+                          uint64_t flags, void *context);
+ssize_t fi_shim_reduce_scatter(struct fid_ep *ep, const void *buf,
+                               size_t count, void *desc, void *result,
+                               void *result_desc, fi_addr_t coll_addr,
+                               enum fi_datatype datatype, enum fi_op op,
+                               uint64_t flags, void *context);
+ssize_t fi_shim_reduce(struct fid_ep *ep, const void *buf, size_t count,
+                       void *desc, void *result, void *result_desc,
+                       fi_addr_t coll_addr, fi_addr_t root_addr,
+                       enum fi_datatype datatype, enum fi_op op,
+                       uint64_t flags, void *context);
+ssize_t fi_shim_scatter(struct fid_ep *ep, const void *buf, size_t count,
+                       void *desc, void *result, void *result_desc,
+                       fi_addr_t coll_addr, fi_addr_t root_addr,
+                       enum fi_datatype datatype, uint64_t flags,
+                       void *context);
+ssize_t fi_shim_gather(struct fid_ep *ep, const void *buf, size_t count,
+                       void *desc, void *result, void *result_desc,
+                       fi_addr_t coll_addr, fi_addr_t root_addr,
+                       enum fi_datatype datatype, uint64_t flags,
+                       void *context);
+
 #endif /* FI_SYS_SHIM_H */

@@ -490,3 +490,280 @@ re-probe every cell)
   sockets/tcp/tcp;ofi_rxm/shm, identical add/set/read/wait
   semantics, one counter binds cleanly to two endpoints) — the
   multi-PE test's progress model rests on that probe.
+
+## v0.1.0-dev — Epic 5 PR: fabric collectives (join lifecycle, AV sets, barrier/broadcast/allreduce/..., event queues)
+
+### The probe first (`probes/epic5_probe.c`, committed)
+
+Four passes, every matrix cell below is this probe's output on
+Beast (libfabric 1.22.0; installed providers: `tcp`, `tcp;ofi_rxm`,
+`udp;ofi_rxd`, `shm`, `sockets`, `sm2`):
+
+- **Pass A** — default-view getinfo (`FI_MSG|FI_TAGGED`, RDM): no
+  record of ANY provider carries `FI_COLLECTIVE` in its caps.
+- **Pass B** — getinfo with `FI_COLLECTIVE` added to the caps hint
+  (unhinted provider name): **only `tcp;ofi_rxm` answers**, with
+  records whose caps carry `FI_COLLECTIVE`. Which NAMED hints answer
+  was measured by the fix-round probe (`probes/epic5_fix_probe.c`,
+  cell H): a `prov_name=tcp` hint returns rc `0` with
+  `tcp;ofi_rxm` records carrying the cap (tcp resolves to the
+  rxm-over-tcp stack); named `udp;ofi_rxd`, `shm`, `sockets`, `sm2`
+  answer `-FI_ENODATA` (`61`).
+- **Pass C** — per default-view provider stack: `fi_query_collective`
+  is `-FI_ENOSYS` for all nine `fi_collective_op` values on every
+  provider (the zeroed-attr form; the fix-probe Q tail shows the
+  typed-input form answers the same); `fi_av_set` is `-FI_ENOSYS`;
+  `fi_join_collective` is `-FI_ENOSYS` on tcp, rxd, shm, sockets,
+  sm2 — the probe SKIPPED the join on the rxm stacks (its
+  `rxm_no_coll` check — name plus cap; not an av_set fact): on the
+  cap-less stack the join call does not exist (`fi_av_set` there is
+  `-FI_ENOSYS`), and on the caps domain fix-probe N2 (a cap-less EP
+  on that domain, the other shape) shows any join is a segfault,
+  not an ENOSYS; the ep
+  collective ops table is NULL (tcp, rxd, shm, sockets, sm2) or the
+  `fi_coll_no_*` stub table (rxm's default-view eps: `fi_barrier`
+  returns `-FI_ENOSYS`, safely).
+- **Pass D** — the `FI_COLLECTIVE`-caps `tcp;ofi_rxm` stack (the
+  application route pass B advertises): `fi_query_collective`
+  returns `0` for FI_BARRIER/FI_BROADCAST/FI_ALLREDUCE/
+  FI_ALLGATHER/FI_SCATTER (max_members = INT32_MAX) and
+  `-FI_ENOSYS` for FI_ALLTOALL/FI_REDUCE_SCATTER/FI_REDUCE/
+  FI_GATHER (the fix round re-measured this split with the typed
+  inputs of fi_collective(3) — see the fix-round section: the
+  zeroed attr the original pass used is secretly "MIN on INT8",
+  both enum 0); `fi_av_set` + insert/remove/union/intersect/diff/addr
+  all return `0`; `fi_join_collective` returns `0` and completes
+  with `FI_JOIN_COMPLETE` on the bound EQ (after progress pumping —
+  the tcp core is manual-progress, `fi_cq_read` drives the util
+  engine); live group ops verified with data: `fi_barrier`,
+  `fi_barrier2`, `fi_allreduce` (sum/min/max on u64, sum on i64,
+  result `7`/`9`), `fi_broadcast` (root=self, buf kept),
+  `fi_allgather` (slot 0 filled); **every collective completion
+  surfaced in the bound TX CQ** with the posted context — none in
+  the RX CQ; `fi_alltoall`/`fi_reduce`/`fi_reduce_scatter`/
+  `fi_gather` return `-FI_ENOSYS` (rxm wires `fi_coll_no_*`).
+- **Offload mode** (`PROBE_PEER_TRANSFER=1 PROBE_OFFLOAD_ONLY=1`):
+  the only getinfo-visible collective provider, `off_coll`, is an
+  OFFLOAD provider — invisible to normal enumeration
+  (`-FI_ENODATA`), reachable only with `FI_PEER_TRANSFER` in the
+  hints' mode plus the internal `OFI_OFFLOAD_PROV_ONLY` getinfo
+  flag, and `fi_domain` returns `-FI_ENOSYS` standalone. It exists
+  to be layered by rxm internally (`rxm_fabric_init_coll` opens it
+  exactly this way) — applications never open it directly.
+
+### What "fabric collectives" (the charter scope item) resolves to
+
+**The surface is real and works on 1.22.0 — on `tcp;ofi_rxm`, and
+only when the whole stack is built from an `FI_COLLECTIVE`-caps
+record.** The epic brief's working assumption ("collectives in 1.22
+are rare, expect ENOSYS everywhere") was wrong in an interesting
+way: the cap never appears in default enumeration, so a casual
+probe sees nothing, but the hinted query reveals rxm's util-coll
+implementation (barrier/broadcast/allreduce/allgather/scatter
+implemented; alltoall/reduce_scatter/reduce/gather stubbed to
+`-FI_ENOSYS`). No other installed provider implements any of it.
+The wrapper therefore ships a FULLY WORKING positive path (tested
+end-to-end below), not a compile-only surface — plus the per-name
+ENOSYS matrix for every other provider.
+
+### Added
+
+- **`fi-sys` shims (Epic 5 section).** `fi_shim_query_collective`,
+  `fi_shim_av_set` (+ insert/remove/union/intersect/diff/addr),
+  `fi_shim_join_collective`, `fi_shim_mc_addr`,
+  `fi_shim_eq_open`/`eq_read`/`eq_readerr`, and the ten collective
+  op shims. **One documented deviation from the raw 1.22 inlines:**
+  `fi_barrier`/`fi_broadcast`/... deref `ep->collective` UNCHECKED
+  (only `fi_barrier2`/`msg` are `FI_CHECK_OP`-guarded, and
+  `fi_barrier2` with flags 0 falls through to the unguarded
+  `fi_barrier`); every non-collective installed provider leaves the
+  table NULL (probed, pass C), so the raw inline is a NULL-deref
+  crash there. The shims add the guard and return `-FI_ENOSYS` —
+  the errno the checked 1.22 ops already return for absent
+  functionality. Bindings regenerated (`FI_GENERATE_BINDINGS=1`),
+  purely additive, copied back.
+
+- **`eq` module (event queues).** `fi_eq_open`/`fi_eq_read`/
+  `fi_eq_readerr` wrapper (`Eq`, `EqAttr`, `EqEntry`, `EqErrEntry`,
+  `EqEvent`): the join contract requires an EQ bound to the ep
+  before `fi_join_collective` (fi_collective(3)), so the collective
+  epic needs the EQ lifecycle. Polling reads only; no `fi_eq_sread`
+  wrapper — the util `sread` drives its wait object, not the
+  domain's progress engine (probed: the bare-sread join wait times
+  out; the CQ-pump loop completes in 0 ms).
+
+- **`ep` module.** `Ep` gains a 7th lifetime `'eq` (the bound EQ
+  borrow — same one-lifetime-per-bound-resource discipline as
+  `'c`/`'sr`), the `Domain::endpoint_coll` constructor (binds EQ
+  with flags 0 before enable, the fi_collective(3) contract; since
+  the fix round it returns a dedicated `CollEp` type and refuses
+  cap-less info), and a recorded `FI_COLLECTIVE`-caps bit of the
+  info the ep was built from (the defense-in-depth input of the
+  join gate).
+
+- **`coll` module (the collective surface).** `CollDataOp` (the
+  eight data collectives) + `CollQuery` (the typed INPUT of
+  `fi_query_collective`: Barrier with its mandated `FI_NOOP`/
+  `FI_VOID` pair, or Data(op, datatype) per fi_collective(3)) +
+  `QueryOp`/`QueryDatatype` (the probed `fi_op`/`fi_datatype`
+  input values); `Domain::query_collective` → `CollAttr` (the
+  OUTPUT fields: `datatype_attr` count/size + `max_members`);
+  `AvSetAttr` + `Av::set_create` → `AvSet` with insert/remove/
+  union/intersect/diff/`coll_addr` (union/intersect/diff carry a
+  runtime same-AV check — see the fix-round section);
+  `CollEp::join_collective` → `Mc` (group handle, `coll_addr()`
+  accessor, `Drop` = the documented group leave); the ep
+  collective ops: safe `barrier`/`barrier2` (no application buffer
+  involved; context opaque), unsafe typed
+  `broadcast`/`alltoall`/`allreduce`/`allgather`/`reduce_scatter`/
+  `reduce`/`scatter`/`gather` over the existing `AtomicElem`
+  (i64/u64) surface with `ReduceOp` (Sum/Min/Max — the probed
+  combining ops).
+
+- **Three 1.22.0 crash hazards closed by construction** (each
+  probed/source-cited in `coll` module docs):
+  1. `fi_join_collective` with a NULL set (the "application-managed"
+     form of fi_collective(3)) segfaults the only implementation —
+     `coll_join_collective` derefs `set` unconditionally
+     (prov/coll/src/coll_coll.c). `join_collective` takes a
+     NON-OPTIONAL `AvSet`; the application-managed form does not
+     exist on 1.22.0 and is not exposed as a crashable call.
+  2. ANY join on an rxm ep built from cap-less info segfaults —
+     the non-NULL-set form included (fix-probe N2;
+     `rxm_join_coll` derefs the NULL `util_coll_ep`,
+     prov/rxm/src/rxm_ep.c) — reachable via safe code as a cap-less
+     ep on a caps domain. `endpoint_coll` refuses cap-less info
+     (`-FI_ENOSYS`) and the join re-checks the recorded cap as
+     defense-in-depth.
+  3. A join on a caps ep with NO bound EQ is ACCEPTED (rc 0,
+     non-NULL mc) and the first progress pump afterwards segfaults
+     (fix-probe N1; `coll_join_comp` container_ofs `ep->util_ep.eq`,
+     prov/coll/src/coll_coll.c) — the gate-review hole the original
+     caps-bit gate did not close. Closed by the `CollEp` type:
+     `join_collective` exists only on the one type whose
+     constructor binds the EQ.
+
+- **Threading pins.** `Eq`, `AvSet`, `Mc`, `CollEp` pinned
+  `!Send + !Sync` (`src/threading_assert.rs` + compile_fail
+  doctests in the crate docs): the EQ-consuming thread, group
+  membership edits and group-op issuance are FI_THREAD_* application
+  contracts.
+
+- **Tests (probe-gated, per provider NAME, legs counted):**
+  `collective_default_view_matrix` (all six providers: query ×9
+  with typed inputs, av_set, barrier — all `-FI_ENOSYS`, asserted
+  per name, unprobed answers reported not asserted, at least one
+  leg required); `collective_join_gate_on_capless_ep`
+  (the constructor refusal of cap-less info — the ep whose any
+  join is signal 11 — plus the type gate's runtime side; a
+  compile_fail doctest asserts the join is not callable on a
+  plain `Ep`); `collective_rxm_caps_lifecycle` (the probe's pass D
+  rebuilt on the wrapper: the typed query matrix with measured
+  attribute values, all six membership ops + the cross-AV
+  refusal, join → `FI_JOIN_COMPLETE` via the progress-pump loop,
+  barrier + allreduce sum/min/max + i64 sum + broadcast +
+  allgather — each with its own buffers and a drained TX-CQ
+  completion — plus the four probed-ENOSYS ops asserted and the
+  BOR/DOUBLE `-FI_EOPNOTSUPP` rejection); `eq_open_and_empty_read`.
+
+### Honest provider matrix (the PR's headline)
+
+| provider | default view | `FI_COLLECTIVE`-hinted (named) | query | av_set | join | group ops |
+|---|---|---|---|---|---|---|
+| `tcp` | no caps | named `tcp` hint → rc 0, `tcp;ofi_rxm` caps records (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
+| `tcp;ofi_rxm` (cap-less stack) | no caps | — | ENOSYS×9 | ENOSYS | join **not measured** (the stack's own `fi_av_set` is ENOSYS — no join call exists; pass C skipped it on its `rxm_no_coll` check, not on this fact) | stub table → ENOSYS |
+| `tcp;ofi_rxm` (cap-less EP on the caps domain) | — | — | — | **works** | **any join segfaults**, non-NULL set included: signal 11 (fix-probe N2; `rxm_join_coll` derefs the NULL `util_coll_ep`, prov/rxm/src/rxm_ep.c) — closed by `endpoint_coll`'s cap refusal | stub table → ENOSYS |
+| `tcp;ofi_rxm` (**caps stack**) | — | **YES** | 5 ops `0` / 4 ENOSYS (fix-probe Q, typed inputs) | **works** | **works** (EQ event) | **barrier/barrier2/broadcast/allreduce/allgather/scatter work; alltoall/reduce/reduce_scatter/gather ENOSYS** |
+| `udp;ofi_rxd` | no caps | named hint → `-FI_ENODATA` (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
+| `shm` | no caps | named hint → `-FI_ENODATA` (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
+| `sockets` | no caps | named hint → `-FI_ENODATA` (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
+| `sm2` | no caps | named hint → `-FI_ENODATA` (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
+| `off_coll` | never enumerated | — | peer-only offload (`fi_domain` = ENOSYS standalone) | — | — | — |
+
+Completion semantics, probed: every collective completion lands in
+the bound **TX** CQ with the posted context; the join completes on
+the bound **EQ** (`FI_JOIN_COMPLETE`).
+
+### Gate-review fix round (head after e5b4707)
+
+The gate review of PR #5 (`REQUEST_CHANGES` on e5b4707) found two
+holes in the original Epic 5 surface and several doc/test claims
+that cited probe cells the probe never produced. This round fixes
+all of it; every new claim traces to the committed
+`probes/epic5_fix_probe.c` (cells cited as fix-probe Q/E1/N1/N2/H).
+
+**The EQ-gate hole (blocker).** The original gate was a caps bit
+copied from the info — but a caps record built via `Domain::endpoint`
+(no EQ bind) also set it, and on 1.22.0 such a join is **accepted**
+(rc 0, non-NULL mc) with the first progress pump afterwards a
+segfault (fix-probe N1: the control CQ read before the join is a
+clean `-FI_EAGAIN`; `coll_join_comp` container_ofs `ep->util_ep.eq`,
+prov/coll/src/coll_coll.c). A bool copied from `info.caps()` is the
+wrong predicate and a dummy `'eq` lifetime cannot distinguish bound
+from unbound. Fixed with a type-state gate: `Domain::endpoint_coll`
+now returns a dedicated **`CollEp`** (the only type with a
+`join_collective` method; a plain `Ep` cannot even name the join —
+asserted by a compile_fail doctest), the constructor mandatorily
+binds the EQ before enable, and it also refuses cap-less info
+because ANY join on a cap-less rxm ep is signal 11, non-NULL set
+included (fix-probe N2 — a cap-less EP on the CAPS DOMAIN, the
+shape pass C's rxm_no_coll skip sidestepped; `rxm_join_coll` derefs
+the NULL `util_coll_ep`, prov/rxm/src/rxm_ep.c). The recorded caps
+bit stays as defense-in-depth inside the join.
+
+**The query inversion (blocker).** `fi_query_collective`'s `op`
+and `datatype` are INPUTS (fi_collective.3: barrier wants
+`FI_NOOP`/`FI_VOID`; data collectives must specify both); the
+outputs are `datatype_attr.count/size` and `max_members`. The
+original wrapper zeroed the attr and reported `op`/`datatype` as
+provider outputs "that come back zero" — but `FI_MIN` and `FI_INT8`
+are both enum value 0, so the zeroed query was secretly "MIN on
+INT8", and the "reports zeroes" citation was false. The API is now
+typed: `CollQuery::Barrier` (NOOP/VOID) or
+`CollQuery::Data(CollDataOp, QueryOp, QueryDatatype)`, with the
+measured truth asserted in the lifecycle test (fix-probe Q):
+SUM/INT64 → `0`, size 8, count **2036** (SUM/UINT64, MIN/INT64,
+MAX/INT64 identical); barrier/broadcast/allgather/scatter → `0`
+with size 0 count 0 (only allreduce fills `datatype_attr`);
+**BOR/DOUBLE → `-FI_EOPNOTSUPP`** (-95) — the op/datatype rejection;
+max_members `2147483647` for every answering op.
+
+**Same-pass fixes.**
+
+- The cap-less rxm join cell in the matrix above no longer claims
+  "ENOSYS + NULL-set segfaults": pass C skipped every join on the
+  rxm stacks (its rxm_no_coll check — not an av_set fact; the
+  cap-less stack's own `fi_av_set` is ENOSYS besides). Fix-probe N2
+  measured the OTHER shape — a cap-less EP on the CAPS domain —
+  and any join there is signal 11. The NULL-set segfault is a
+  different function, on the caps stack
+  (`coll_join_collective`, prov/coll/src/coll_coll.c).
+- `EqEntry::fid` no longer claims identity with the returned `Mc`:
+  the join event is a 24-byte `fi_eq_entry` read through a 16-byte
+  `fi_eq_cm_entry` buffer (`fid` is the first field of both, so the
+  pointer is right), and 1.22.0's `coll_join_comp` writes the
+  PARENT group's fid — which differs from the new `mc` (fix-probe
+  E1, `same=0`).
+- The `-FI_ENODATA` claim is now what the probe printed: a named
+  `tcp` hint returns rc 0 with `tcp;ofi_rxm` records carrying the
+  cap; named `udp;ofi_rxd`/`shm`/`sockets`/`sm2` return `-61`
+  (fix-probe H).
+- The crate-root completion paragraph's false Epic-3 sentence is
+  repaired: RMA/atomic result buffers are trustworthy only after
+  the completion is READ from the bound TX CQ (the Epic 5 edit had
+  dropped that ending mid-sentence).
+- `barrier2`'s comment now matches the shim: the 1.22 inline falls
+  through to the UNGUARDED `fi_barrier` when `flags == 0` (not
+  "nonzero flags fall back"); the shim guards both paths.
+- `AvSet::union`/`intersect`/`diff` no longer claim the type
+  proves same-AV (two AVs of one domain type-check): they carry a
+  real runtime check on the recorded AV handle and answer
+  `-FI_EINVAL` on mismatch — the 1.22.0 provider would only
+  `assert(src_av_set->av == dst_av_set->av)` and abort
+  (prov/coll/src/coll_av_set.c). Asserted in the lifecycle test
+  with a second AV of the same domain.
+- `collective_rxm_caps_lifecycle` no longer overlaps allreduce
+  min/max into one result buffer with NULL contexts and reads
+  before the completions surface: each op gets its own buffers and
+  context, and the TX CQ is drained for that completion before the
+  result is read — the contract the method docs state.
