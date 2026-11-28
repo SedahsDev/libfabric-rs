@@ -21,8 +21,9 @@
 //! # Threading model (the FI_THREAD_* discipline)
 //!
 //! libfabric lets each domain pick a threading model at creation
-//! (`FI_THREAD_UNSAFE`, `FI_THREAD_COMPLETION`, `FI_THREAD_DOMAIN`,
-//! `FI_THREAD_SAFE`, ...), exactly the shape of the Send/Sync trap that
+//! (`FI_THREAD_UNSPEC`, `FI_THREAD_COMPLETION`, `FI_THREAD_DOMAIN`,
+//! `FI_THREAD_SAFE`, `FI_THREAD_FID`, `FI_THREAD_ENDPOINT`, ...),
+//! exactly the shape of the Send/Sync trap that
 //! ucx-rs documented in its #235/#48 lessons: the *library* may permit
 //! multi-threaded access, but a blanket `Send + Sync` on a wrapper is a
 //! promise the wrapper cannot keep, because the application contract

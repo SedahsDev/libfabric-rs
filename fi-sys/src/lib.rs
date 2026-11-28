@@ -5,7 +5,10 @@
 //! Generated from the libfabric headers (`rdma/fabric.h` and the
 //! `rdma/fi_*.h` API sub-headers, see `wrapper.h`) via bindgen, with the
 //! generated bindings **committed** as [`bindings`]: a build never needs
-//! bindgen or a C compiler to produce matching output. Set
+//! bindgen to produce matching output — but it DOES always need a C
+//! compiler, because `build.rs` compiles `shim.c` (the extern wrappers
+//! around libfabric's static-inline ops-table dispatch that bindgen
+//! cannot translate). Set
 //! `FI_GENERATE_BINDINGS=1` to regenerate into `OUT_DIR` against the
 //! libfabric found via `FI_PREFIX` (default: `$HOME/opt/libfabric`, then
 //! `/usr`, then pkg-config).

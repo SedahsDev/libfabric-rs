@@ -18,10 +18,11 @@ use std::marker::PhantomData;
 /// CONTRACT it demands: everything opened from the domain (endpoints,
 /// AVs, CQs, MRs — later PRs) must be closed before it is dropped.
 /// Pinned `!Send + !Sync` (charter discipline, `src/threading_assert.rs`):
-/// a domain created `FI_THREAD_UNSAFE` allows exactly one thread of
-/// access, and even `FI_THREAD_SAFE` only makes *libfabric's* internals
-/// concurrent — it is not a promise this wrapper makes about your
-/// protocol, so safe code must not move or share a `Domain` across
+/// the closest 1.22 mode is `FI_THREAD_COMPLETION` (one thread per
+/// completion context — a single-context user is effectively
+/// single-threaded), and even `FI_THREAD_SAFE` only makes *libfabric's*
+/// internals concurrent — it is not a promise this wrapper makes about
+/// your protocol, so safe code must not move or share a `Domain` across
 /// threads. A per-model wrapper (the `MtWorker` pattern from ucx-rs) is
 /// future work and will state its own audited promise.
 pub struct Domain<'f> {
