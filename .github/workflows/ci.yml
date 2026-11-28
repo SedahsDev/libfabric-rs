@@ -1,0 +1,229 @@
+name: CI
+
+# Tiered CI like ucx-rs. libfabric 1.22.0 is built from a sha256-pinned
+# source tarball in every job: ubuntu-24.04's libfabric-dev is 1.17.0,
+# far below the charter baseline, so apt is not a reliable path (the
+# same reasoning as ucx-rs's from-source UCX recipe).
+#
+# Arch note: hosted runners are x86_64 only. aarch64 is covered
+# locally on Spark (GB10) in later epics per the charter; when hosted
+# aarch64 runners are wired in, mirror the jobs below.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  CARGO_TERM_COLOR: always
+  # libfabric 1.22.0 release tarball (ofiwg) — pinned by sha256.
+  LIBFABRIC_VER: "1.22.0"
+  LIBFABRIC_SHA256: 485e6cafa66c9e4f6aa688d2c9526e274c47fda3a783cf1dd8f7c69a07e2d5fe
+  # Bump when the configure flags below change, so a stale cache is not restored.
+  LIBFABRIC_BUILD_REV: 1
+
+jobs:
+  tier0:
+    name: Tier 0 (fmt / clippy / test / doc)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # The prefix must exist and be owned by the runner user before the
+      # cache step restores into it.
+      - name: Prepare the libfabric prefix
+        run: |
+          sudo mkdir -p "/opt/libfabric-$LIBFABRIC_VER"
+          sudo chown "$(id -u):$(id -g)" "/opt/libfabric-$LIBFABRIC_VER"
+
+      - name: Cache libfabric ${{ env.LIBFABRIC_VER }}
+        id: libfabric-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/libfabric-${{ env.LIBFABRIC_VER }}
+          key: libfabric-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBFABRIC_VER }}-rev${{ env.LIBFABRIC_BUILD_REV }}
+
+      # No RDMA stack on hosted runners, so configure picks tcp/shm/util
+      # providers only; that is exactly the v1 baseline surface.
+      - name: Build libfabric ${{ env.LIBFABRIC_VER }} from source (cache miss)
+        if: steps.libfabric-cache.outputs.cache-hit != 'true'
+        shell: bash -eo pipefail {0}
+        run: |
+          cd /tmp
+          curl -fsSL -O "https://github.com/ofiwg/libfabric/releases/download/v${LIBFABRIC_VER}/libfabric-${LIBFABRIC_VER}.tar.bz2"
+          echo "${LIBFABRIC_SHA256}  libfabric-${LIBFABRIC_VER}.tar.bz2" | sha256sum -c -
+          tar -xjf "libfabric-${LIBFABRIC_VER}.tar.bz2"
+          cd "libfabric-${LIBFABRIC_VER}"
+          ./configure --prefix="/opt/libfabric-${LIBFABRIC_VER}"
+          make -j"$(nproc)"
+          make install
+
+      - name: Set FI_PREFIX
+        run: echo "FI_PREFIX=/opt/libfabric-$LIBFABRIC_VER" >> "$GITHUB_ENV"
+
+      # Fail fast if the restored or built install is not the expected
+      # version. build.rs adds an rpath to $FI_PREFIX/lib, so the tests
+      # load this install, not a system libfabric.
+      - name: Check the libfabric version
+        shell: bash -eo pipefail {0}
+        run: |
+          "$FI_PREFIX/bin/fi_info" --version | tee /tmp/fi_info_version.txt
+          grep -q "^libfabric: ${LIBFABRIC_VER}$" /tmp/fi_info_version.txt
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: test
+        run: cargo test --locked -- --test-threads=1
+
+      # Broken intra-doc links only show up in rustdoc (ucx-rs #231 lesson).
+      - name: doc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked
+
+  msrv:
+    name: MSRV (Rust 1.78)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.78 (rust-version in Cargo.toml)
+        uses: dtolnay/rust-toolchain@1.78
+
+      - name: Prepare the libfabric prefix
+        run: |
+          sudo mkdir -p "/opt/libfabric-$LIBFABRIC_VER"
+          sudo chown "$(id -u):$(id -g)" "/opt/libfabric-$LIBFABRIC_VER"
+
+      - name: Cache libfabric ${{ env.LIBFABRIC_VER }}
+        id: libfabric-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/libfabric-${{ env.LIBFABRIC_VER }}
+          key: libfabric-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBFABRIC_VER }}-rev${{ env.LIBFABRIC_BUILD_REV }}
+
+      - name: Build libfabric ${{ env.LIBFABRIC_VER }} from source (cache miss)
+        if: steps.libfabric-cache.outputs.cache-hit != 'true'
+        shell: bash -eo pipefail {0}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl
+          cd /tmp
+          curl -fsSL -O "https://github.com/ofiwg/libfabric/releases/download/v${LIBFABRIC_VER}/libfabric-${LIBFABRIC_VER}.tar.bz2"
+          echo "${LIBFABRIC_SHA256}  libfabric-${LIBFABRIC_VER}.tar.bz2" | sha256sum -c -
+          tar -xjf "libfabric-${LIBFABRIC_VER}.tar.bz2"
+          cd "libfabric-${LIBFABRIC_VER}"
+          ./configure --prefix="/opt/libfabric-${LIBFABRIC_VER}"
+          make -j"$(nproc)"
+          make install
+
+      - name: Set FI_PREFIX
+        run: echo "FI_PREFIX=/opt/libfabric-$LIBFABRIC_VER" >> "$GITHUB_ENV"
+
+      - name: check
+        run: cargo check --locked --all-targets
+
+  tier1-bindgen:
+    name: Tier 1 (libfabric 1.22.0, bindgen + version guard)
+    runs-on: ubuntu-24.04
+    env:
+      # Regenerate bindings with bindgen against the real 1.22.0 headers
+      # instead of compiling the committed src/bindings.rs, and run
+      # build.rs's libfabric version guard. Both are fatal under this
+      # flag: an unsupported version or a bindgen failure fails the
+      # build; there is no silent fallback to the committed bindings.
+      FI_GENERATE_BINDINGS: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install libclang (bindgen) and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev clang
+
+      - name: Prepare the libfabric prefix
+        run: |
+          sudo mkdir -p "/opt/libfabric-$LIBFABRIC_VER"
+          sudo chown "$(id -u):$(id -g)" "/opt/libfabric-$LIBFABRIC_VER"
+
+      - name: Cache libfabric ${{ env.LIBFABRIC_VER }}
+        id: libfabric-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/libfabric-${{ env.LIBFABRIC_VER }}
+          key: libfabric-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBFABRIC_VER }}-rev${{ env.LIBFABRIC_BUILD_REV }}
+
+      - name: Build libfabric ${{ env.LIBFABRIC_VER }} from source (cache miss)
+        if: steps.libfabric-cache.outputs.cache-hit != 'true'
+        shell: bash -eo pipefail {0}
+        run: |
+          cd /tmp
+          curl -fsSL -O "https://github.com/ofiwg/libfabric/releases/download/v${LIBFABRIC_VER}/libfabric-${LIBFABRIC_VER}.tar.bz2"
+          echo "${LIBFABRIC_SHA256}  libfabric-${LIBFABRIC_VER}.tar.bz2" | sha256sum -c -
+          tar -xjf "libfabric-${LIBFABRIC_VER}.tar.bz2"
+          cd "libfabric-${LIBFABRIC_VER}"
+          ./configure --prefix="/opt/libfabric-${LIBFABRIC_VER}"
+          make -j"$(nproc)"
+          make install
+
+      - name: Set FI_PREFIX
+        run: echo "FI_PREFIX=/opt/libfabric-$LIBFABRIC_VER" >> "$GITHUB_ENV"
+
+      - name: Check the libfabric version
+        shell: bash -eo pipefail {0}
+        run: |
+          "$FI_PREFIX/bin/fi_info" --version | tee /tmp/fi_info_version.txt
+          grep -q "^libfabric: ${LIBFABRIC_VER}$" /tmp/fi_info_version.txt
+
+      # Proves the bindgen path and the version guard ran in this job:
+      # build.rs prints both lines only after the guard passed and
+      # bindgen succeeded.
+      - name: bindgen + version guard (libfabric 1.22 headers)
+        shell: bash -eo pipefail {0}
+        run: |
+          cargo build --locked 2>&1 | tee /tmp/bindgen_build.log
+          grep -F "libfabric API 1.22" /tmp/bindgen_build.log
+          grep -F "matches supported range" /tmp/bindgen_build.log
+          grep -F "bindgen succeeded" /tmp/bindgen_build.log
+
+      - name: clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: test
+        run: cargo test --locked -- --test-threads=1
+
+      # Negative test: headers that advertise API 1.21 (below baseline)
+      # must fail the build in the guard, before bindgen or the shim
+      # compile runs. Last step on purpose: changing FI_PREFIX reruns
+      # build.rs for the shared target dir.
+      - name: version guard rejects API 1.21 headers
+        # -e is safe here: a failing command in an `if` condition does not exit.
+        shell: bash -eo pipefail {0}
+        run: |
+          fake=/tmp/fake-fi-1.21
+          mkdir -p "$fake/include/rdma" "$fake/lib"
+          cp -r "$FI_PREFIX/include/rdma/." "$fake/include/rdma/"
+          sed -i 's/#define FI_MINOR_VERSION 22/#define FI_MINOR_VERSION 21/' "$fake/include/rdma/fabric.h"
+          if FI_PREFIX="$fake" cargo check --locked > /tmp/guard.log 2>&1; then
+            cat /tmp/guard.log
+            echo "::error::build.rs accepted libfabric 1.21 headers"
+            exit 1
+          fi
+          cat /tmp/guard.log
+          grep -F "libfabric API 1.21" /tmp/guard.log
+          grep -F "this crate supports 1.22 only" /tmp/guard.log

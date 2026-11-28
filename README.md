@@ -1,0 +1,52 @@
+# libfabric-rs
+
+Rust bindings for [libfabric](https://ofiwg.github.io/libfabric/) (Open Fabrics Interfaces): the libfabric equivalent of what [ucx-rs](https://github.com/SedahsDev/ucx-rs) is for UCX in this ecosystem.
+
+**This project is born LLM-generated** (see `CHARTER.md`): every commit, review and merge is agent work under the SedahsDev pipeline; nothing human-written ships. The owner holds veto power and sees campaign summaries.
+
+Two layers, per the charter:
+
+| Component | Role |
+| --- | --- |
+| `fi-sys` | bindgen bindings for libfabric 1.22 — **committed** `src/bindings.rs`, version-guarded, plus a compiled C shim for libfabric's `static inline` dispatchers |
+| `libfabric-rs` | safe-as-possible surface: honest `unsafe`, `!Send`/`!Sync` pins on object handles, borrow-checked destruction order |
+
+## Status (scaffold/init, v0.1.0-dev)
+
+| Surface | Status |
+| --- | --- |
+| `fi_getinfo` provider enumeration (`FabricInfo`/`Info`) | done |
+| `fi_fabric` (`Fabric`) | done |
+| `fi_domain` (`Domain`) | done |
+| Endpoints, AVs, CQs, counters, MRs | planned (v1 scope) |
+| Tagged messaging, RMA, atomics (fetch/compare) | planned (v1 scope) |
+| Scalable endpoints, shared Rx contexts, collectives | planned (v1 scope) |
+| Provider-specific `fi_ext_*` surfaces | out of v1 scope |
+
+Threading: all object handles are pinned `!Send + !Sync` (compile_fail doctests + a static-assert matrix). libfabric's FI_THREAD_* models are application contracts, not properties a raw wrapper can vouch for — the ucx-rs #235/#48 lesson. Per-model wrappers arrive with their own audited SAFETY docs.
+
+## Build
+
+Requires libfabric **API 1.22** headers + library (enforced at build time; the guard runs in every mode):
+
+```bash
+export FI_PREFIX=$HOME/opt/libfabric   # or install to /usr, or have pkg-config find it
+cargo build --workspace
+cargo test --workspace                # real fi_getinfo/fi_fabric/fi_domain, no skip path
+```
+
+`FI_GENERATE_BINDINGS=1` regenerates bindings into `OUT_DIR` via bindgen (needs `libclang`); the default build uses the committed `src/bindings.rs` and never needs bindgen.
+
+Note: ubuntu-24.04's `libfabric-dev` is 1.17.0 — below baseline; CI builds 1.22.0 from a sha256-pinned source tarball instead.
+
+## Version support
+
+libfabric API **1.22 only** (charter baseline; the version Beast and Spark run). MSRV: Rust 1.78.
+
+## CI
+
+Tiered like ucx-rs (`.github/workflows/ci.yml`): Tier 0 fmt/clippy/test/doc, an MSRV job, and a Tier 1 bindgen+version-guard job (with a negative guard test). Hosted runners are x86_64; aarch64 is covered on Spark (GB10) in later epics per the charter.
+
+## License
+
+Dual MIT OR Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).

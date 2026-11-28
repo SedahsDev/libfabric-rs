@@ -1,0 +1,220 @@
+// (C) Copyright 2026 SedahsDev / libfabric-rs contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Provider enumeration: `fi_getinfo` / `fi_info`.
+//!
+//! [`FabricInfo`] owns the list of provider records returned by one
+//! `fi_getinfo` call (freed with `fi_freeinfo` on drop);
+//! [`FabricInfo::iter`] borrows the records as [`Info`] nodes.
+
+use crate::error::{check, Error};
+use std::ffi::CStr;
+use std::marker::PhantomData;
+
+/// The list of providers matching a query: the `fi_info` linked list
+/// returned by one `fi_getinfo` call.
+///
+/// SAFETY: this type KEEPS sole ownership of the whole `fi_info` list
+/// (the head pointer returned by `fi_getinfo`); nothing else may free it
+/// or mutate the list structure. The CONTRACT of every accessor is that
+/// it only reads fields libfabric filled in. It is pinned `!Send +
+/// !Sync` (charter discipline, `src/threading_assert.rs`): no wrapper
+/// here promises any FI_THREAD_* model, so safe code must not move or
+/// share it.
+pub struct FabricInfo {
+    head: *mut fi_sys::bindings::fi_info,
+}
+
+impl FabricInfo {
+    /// Enumerate providers: `fi_getinfo(NULL, NULL, NULL, 0, NULL)` — no
+    /// node/service, no hints, every provider that accepts the default
+    /// capability set. Returns `-FI_ENODATA` as an error when no provider
+    /// matches; treat an `Ok` list as non-empty.
+    pub fn get() -> Result<FabricInfo, Error> {
+        let mut head: *mut fi_sys::bindings::fi_info = std::ptr::null_mut();
+        // SAFETY: `version` is the API this crate was compiled against
+        // (1.22, guarded by fi-sys's build script); `head` is a valid
+        // out-pointer; node/service/hints are NULL, which fi_getinfo
+        // documents as "match anything". On failure head stays NULL.
+        let rc = unsafe {
+            fi_sys::bindings::fi_getinfo(
+                fi_sys::bindings::fi_version(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut head,
+            )
+        };
+        check(rc)?;
+        assert!(!head.is_null(), "fi_getinfo returned 0 but a NULL list");
+        Ok(FabricInfo { head })
+    }
+
+    /// Iterate the providers in the list, in `fi_getinfo`'s priority order.
+    pub fn iter(&self) -> impl Iterator<Item = Info<'_>> {
+        let mut next = self.head;
+        std::iter::from_fn(move || {
+            if next.is_null() {
+                None
+            } else {
+                // SAFETY: `next` is a node of the list this FabricInfo
+                // owns; the nodes stay alive as long as `self` (freed only
+                // in Drop), and the borrow in Info<'_> is what enforces it.
+                let node = unsafe { &*next };
+                next = node.next;
+                Some(Info {
+                    ptr: node as *const _,
+                    _list: PhantomData,
+                })
+            }
+        })
+    }
+
+    /// Number of providers in the list.
+    pub fn len(&self) -> usize {
+        self.iter().count()
+    }
+
+    /// True only for a query that matched no provider (cannot happen for
+    /// [`FabricInfo::get()`], which errors on the empty match).
+    pub fn is_empty(&self) -> bool {
+        self.head.is_null()
+    }
+
+    /// The first (highest-priority) provider record.
+    pub fn first(&self) -> Info<'_> {
+        self.iter().next().expect("FabricInfo list is empty")
+    }
+}
+
+impl Drop for FabricInfo {
+    fn drop(&mut self) {
+        if !self.head.is_null() {
+            // SAFETY: self.head is the pointer fi_getinfo returned and
+            // this type's invariant is that it is freed exactly once, here.
+            unsafe { fi_sys::bindings::fi_freeinfo(self.head) };
+            self.head = std::ptr::null_mut();
+        }
+    }
+}
+
+/// One provider record, borrowed from a [`FabricInfo`] list.
+///
+/// SAFETY: this type KEEPS nothing — it borrows a `fi_info` node owned
+/// by the parent list, and the `'a` lifetime pins the node to it. The
+/// CONTRACT of every accessor is that it only reads fields libfabric
+/// filled in, never mutates them. Pinned `!Send + !Sync` like every
+/// handle in this crate (see the crate docs).
+pub struct Info<'a> {
+    ptr: *const fi_sys::bindings::fi_info,
+    _list: PhantomData<&'a ()>,
+}
+
+impl Info<'_> {
+    /// The provider that produced this record, e.g. `"tcp"` or `"shm"`.
+    pub fn provider(&self) -> &str {
+        self.cstr(self.fabric_attr().prov_name)
+    }
+
+    /// The fabric name (may be empty for unnamed fabrics).
+    pub fn fabric_name(&self) -> &str {
+        self.cstr(self.fabric_attr().name)
+    }
+
+    /// The domain name, e.g. the interface or device this record targets.
+    pub fn domain_name(&self) -> &str {
+        self.cstr(self.domain_attr().name)
+    }
+
+    /// The raw `fi_info` pointer, for the crate-internal bootstrap calls
+    /// (`fi_fabric`, `fi_domain`) that take attributes out of it.
+    pub(crate) fn as_ptr(&self) -> *const fi_sys::bindings::fi_info {
+        self.ptr
+    }
+
+    /// Raw `fi_fabric_attr` pointer for `Fabric::new` (`fi_fabric`).
+    pub(crate) fn fabric_attr_ptr(&self) -> *mut fi_sys::bindings::fi_fabric_attr {
+        let p = self.info().fabric_attr;
+        assert!(!p.is_null(), "fi_info.fabric_attr is NULL");
+        p
+    }
+
+    fn info(&self) -> &fi_sys::bindings::fi_info {
+        // SAFETY: `ptr` was obtained from the owning list in
+        // FabricInfo::iter, is never freed while the borrow lives, and is
+        // only read here.
+        unsafe { &*self.ptr }
+    }
+
+    /// SAFETY: libfabric fills every `fabric_attr`/`domain_attr` of a
+    /// `fi_getinfo` result; the assert keeps a corrupt list honest
+    /// instead of dereferencing NULL.
+    fn fabric_attr(&self) -> &fi_sys::bindings::fi_fabric_attr {
+        let p = self.info().fabric_attr;
+        assert!(!p.is_null(), "fi_info.fabric_attr is NULL");
+        unsafe { &*p }
+    }
+
+    fn domain_attr(&self) -> &fi_sys::bindings::fi_domain_attr {
+        let p = self.info().domain_attr;
+        assert!(!p.is_null(), "fi_info.domain_attr is NULL");
+        unsafe { &*p }
+    }
+
+    /// SAFETY contract: libfabric fills C strings in fi_info with
+    /// either NULL or NUL-terminated bytes; names are ASCII
+    /// device/interface names in practice, and the conversion keeps the
+    /// accessor honest if one ever is not UTF-8.
+    fn cstr(&self, ptr: *const std::os::raw::c_char) -> &str {
+        if ptr.is_null() {
+            ""
+        } else {
+            // SAFETY: non-NULL points at a NUL-terminated string owned by
+            // the fi_info node (alive for the borrow, per above).
+            unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real `fi_getinfo` enumeration: must list at least one provider
+    /// on any machine with a working libfabric (Beast: tcp over enp6s0;
+    /// CI: the tcp/shm/util providers built from source). No skip path:
+    /// a machine that cannot enumerate providers cannot run this crate's
+    /// tests at all.
+    #[test]
+    fn getinfo_enumerates_providers() {
+        let list = FabricInfo::get().expect("fi_getinfo failed");
+        let providers: Vec<String> = list.iter().map(|i| i.provider().to_string()).collect();
+        assert!(
+            !providers.is_empty(),
+            "fi_getinfo returned an empty provider list"
+        );
+        for p in &providers {
+            assert!(!p.is_empty(), "provider with empty name in {providers:?}");
+        }
+        eprintln!("providers: {providers:?}");
+        // tcp is the v1 baseline provider (charter: sockets/tcp paths).
+        assert!(
+            providers.iter().any(|p| *p == "tcp"),
+            "tcp provider missing; found {providers:?}"
+        );
+    }
+
+    /// Dropping the list frees it; a second query right after exercises
+    /// the full get/free cycle for leaks and reuse.
+    #[test]
+    fn getinfo_drop_and_requery() {
+        let names = FabricInfo::get()
+            .expect("first fi_getinfo failed")
+            .iter()
+            .map(|i| i.provider().to_string())
+            .collect::<Vec<_>>();
+        drop(names);
+        let again = FabricInfo::get().expect("second fi_getinfo failed");
+        assert!(!again.is_empty());
+    }
+}
