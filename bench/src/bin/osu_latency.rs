@@ -190,8 +190,8 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             provider()
         ));
         raw_stdout(
-            "# latency = per-rep RTT / 2, us; distribution = nearest-rank \
-             percentiles over ALL reps\n",
+            "# latency = per-rep RTT / 2, us; distribution = percentiles by rank round((n-1)p/100) \
+             over ALL reps\n",
         );
         raw_stdout(
             "# bytes      p10       p25       median    p75       p90       min       max\n",

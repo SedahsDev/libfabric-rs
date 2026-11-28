@@ -59,13 +59,17 @@ cargo run -p bench --release --bin osu_atomic
   completion is ever dropped or double-counted). Window = `512 KiB /
   size` posts clamped to [1, 64].
 - **Warmup outside every timed phase** (1 000×8B global + one window
-  per size for the streams; into a scratch cell for `osu_atomic` so
+  per size for the streams — painted with the bit-flipped pattern, so
+  the post-stream byte checks prove the timed writes rather than
+  warmup leftovers; into a scratch cell for `osu_atomic` so
   discarded warmup adds cannot touch the verified sum).
 - **Medians + distribution, all reps.** Every table cell is the
-  nearest-rank percentile over the FULL sample set (latency: all
-  10 000 reps/size; streams: all windows). No trimming, no
-  cherry-picking. Headline rate = the aggregate over the whole timed
-  stream.
+  percentile at rank `round((n−1)·p/100)` over the FULL sample set
+  (latency: all 10 000 reps/size; streams: all windows) — a real
+  sample value at that rank, never interpolated (the formula
+  `summarize()` runs, not NIST's ceil-based nearest rank). No
+  trimming, no cherry-picking. Headline rate = the aggregate over
+  the whole timed stream.
 - **Data integrity is verified, not assumed.** `osu_latency`: PE1
   asserts every received payload's length and lead byte every rep.
   `osu_bw`/`osu_bibw`: after each size's flush, the target PE
@@ -74,12 +78,13 @@ cargo run -p bench --release --bin osu_atomic
   exactly 10 240 (`ops` verified in its output).
 - **One caveat set, stated once (here).** No CPU pinning (taskset) is
   done and no frequency/turbo control — both PEs compete for cores
-  like any user's processes would; medians over 10 000+ reps absorb
+  like any user's processes would; medians over the full sample sets
+  (10 000 reps/size for latency, every window for the streams) absorb
   most of that, but the max column shows the tail. The 1 MiB stream
   sizes run window=1 (one post + one completion read per sample), so
   their per-window distributions are broad — the aggregate column is
-  the honest headline there. Spark's 512 B latency median (5.3 µs)
-  reads *below* its 8 B median (7.5 µs) in the recorded run —
+  the honest headline there. Spark's 512 B latency median (5.2 µs)
+  reads *below* its 8 B median (7.3 µs) in the recorded run —
   core-scheduling skew on a busy GB10, reported as measured.
 
 ## Environment (identical binaries on both arches)
@@ -100,12 +105,12 @@ over all reps.
 
 | bytes | Beast median | Beast p10–p90 | Spark median | Spark p10–p90 | Beast min–max | Spark min–max |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | 4.50 | 4.34–4.94 | 7.54 | 5.43–8.49 | 4.22–3009.6 | 4.82–29.6 |
-| 8 | 4.48 | 4.42–4.94 | 7.49 | 5.46–8.37 | 4.32–8.9 | 4.92–1553.0 |
-| 64 | 4.50 | 4.39–4.95 | 7.50 | 5.42–8.47 | 4.27–11.3 | 4.82–24.2 |
-| 512 | 4.84 | 4.42–5.04 | 5.28 | 4.92–5.73 | 4.35–16.4 | 4.46–34.0 |
-| 4096 | 5.34 | 5.14–6.05 | 6.30 | 5.89–6.82 | 4.74–15.2 | 5.31–31.7 |
-| 65536 | 24.16 | 23.68–25.72 | 26.46 | 25.26–27.94 | 22.61–48.2 | 23.66–64.3 |
+| 0 | 4.32 | 4.24–4.75 | 7.26 | 5.34–8.17 | 4.18–2977.6 | 4.89–1489.1 |
+| 8 | 4.28 | 4.23–4.70 | 7.28 | 5.34–8.22 | 4.15–13.9 | 4.83–23.6 |
+| 64 | 4.28 | 4.24–4.70 | 7.23 | 5.38–8.19 | 4.13–23.5 | 4.85–26.7 |
+| 512 | 4.54 | 4.34–4.85 | 5.25 | 4.90–5.67 | 4.28–10.1 | 4.43–27.6 |
+| 4096 | 5.18 | 5.04–5.68 | 6.22 | 5.83–6.72 | 4.59–12.9 | 5.34–32.1 |
+| 65536 | 24.66 | 23.92–26.36 | 26.12 | 25.05–27.70 | 22.48–54.9 | 23.48–77.6 |
 
 (Raw: `bench/results/{beast,spark}-osu_latency.txt`.)
 
@@ -126,8 +131,10 @@ verifies every covered byte each size. MB = 1 048 576 bytes.
 | 524288 | 128 | 1 | 8303 | 8669 | 10009 | 10140 |
 | 1048576 | 100 | 1 | 6494 | 8260 | 8831 | 8873 |
 
-Window med/p10/p90 are in the raw files. The Beast 1 MiB aggregate is
-dragged by a slow first window (its own p90 is 8549 MB/s) — reported
+Window med/p10/p90 are in the raw files. The Beast 1 MiB aggregate
+(6494.06) sits below its own window median (8260.43): that raw row's
+p10 is 2689.74 against a p90 of 8549.05 — window=1 samples spread
+that wide, so the aggregate column is the honest headline — reported
 as measured, not trimmed.
 
 (Raw: `bench/results/{beast,spark}-osu_bw.txt`.)
@@ -147,8 +154,9 @@ PE1's own timed stream for the symmetry check.
 | 1048576 | 100 | 1 | 4518 | 2184 | 9855 | 4953 |
 
 The Beast run caught a busy host (its per-window p10–p90 spread is in
-the raw file: 1.7–6.6 GB/s at 512 KiB, i.e. very noisy windows) —
-that run is the recorded number, unedited.
+the raw file: 1.7–4.7 GB/s at 512 KiB — p10 1735.66, p90 4659.70
+MB/s — i.e. very noisy windows) — that run is the recorded number,
+unedited.
 
 (Raw: `bench/results/{beast,spark}-osu_bibw.txt`.)
 
@@ -156,14 +164,16 @@ that run is the recorded number, unedited.
 
 `fi_atomic` FI_SUM i64 (+1) on a remote cell, 10 240 adds in 64-post
 windows (window = 64 posts + 64 completion reads); PE0 verifies the
-cell equals exactly 10 240 after the run (both arches: verified).
+cell equals exactly 10 240 after the run and prints the whole record
+— PE1 ships its measurements inside the done message, so one process
+owns the `.txt` (both arches: verified).
 
 | | Beast | Spark |
 | --- | --- | --- |
-| aggregate ops/µs | 0.211 | 0.189 |
-| window median ops/µs | 0.212 | 0.191 |
-| window p10–p90 | 0.206–0.217 | 0.181–0.201 |
-| window min–max | 0.164–0.220 | 0.143–0.209 |
+| aggregate ops/µs | 0.209 | 0.185 |
+| window median ops/µs | 0.210 | 0.187 |
+| window p10–p90 | 0.206–0.213 | 0.178–0.196 |
+| window min–max | 0.158–0.217 | 0.145–0.209 |
 
 Read honestly: ~5 µs/op is the fully-synchronous per-op cost of this
 completion model (window completion reads + progress-polling +

@@ -22,8 +22,7 @@
 
 use bench::{provider, raw_stderr, raw_stdout, spawn_pair, summarize, Fail, MrWire};
 use libfabric_rs::{
-    Av, AvAttr, Cq, CqAttr, CqFormat, Domain, Error, Fabric, FabricInfo, MrAccess, MrAttr,
-    FI_ADDR_UNSPEC,
+    Av, AvAttr, Cq, CqAttr, CqFormat, Domain, Fabric, FabricInfo, MrAccess, MrAttr, FI_ADDR_UNSPEC,
 };
 use std::os::raw::c_void;
 use std::process::exit;
@@ -148,17 +147,26 @@ fn pe_main(role: u32) -> Result<(), Fail> {
 
     // Key exchange, both roles mirrored so either side may start
     // posting first. The send's completion is consumed before any
-    // stream begins, so the key message is fully out.
+    // stream begins, so the key message is fully out. PE0 keeps the
+    // EXCHANGED pair — its `fi_write`s address the PEER's region, and
+    // the wire pair (not PE0's own registration) is what names that
+    // region (the `rma_amo_ping` pattern; both sides request key
+    // 0x1234 and assert it, so the recorded runs moved data either
+    // way — the wire is the honest addressing source).
     // SAFETY: one live PE stack, dest names the peer (the send/recv
     // helper contracts).
-    unsafe {
+    let peer_key = unsafe {
         if role == 0 {
             let peer_wire = bench::recv_mr_wire(&ep, &tx, &rx, T_KEY)?;
             assert_eq!(peer_wire.key, 0x1234, "peer key");
+            peer_wire.key
         } else {
+            // PE1 posts no writes in this bench (unidirectional): it
+            // registers the target and hands the pair to PE0.
             bench::send_mr_wire(&ep, &tx, &rx, dest, T_KEY, wire)?;
+            key
         }
-    }
+    };
 
     let mut send_buf = vec![0u8; SIZES[8]];
 
@@ -176,27 +184,46 @@ fn pe_main(role: u32) -> Result<(), Fail> {
         let n = msg_count(size as u64);
         let w = window(size as u64);
         let pattern = 0xA0 | (si as u8 & 0x0F);
+        // Warmup paints the bit-flipped pattern so the post-stream
+        // byte check proves the TIMED writes (a dropped timed write
+        // leaves `!pattern` or 0 in the slot and fails the check,
+        // instead of hiding under warmup's own pattern — the
+        // `osu_atomic` scratch-cell lesson, applied to the streams).
         for byte in send_buf.iter_mut() {
-            *byte = pattern;
+            *byte = !pattern;
         }
-
-        let post_one = |idx: u64| -> Result<(), Error> {
-            let offset = (idx % SLOTS) as usize * size;
-            // SAFETY: send_buf stays valid and untouched until the
-            // window's completions are read (the fi_write contract).
-            unsafe { ep.write(&send_buf[..size], dest, offset as u64, key, op_ctx_ptr) }
-        };
 
         match role {
             0 => {
                 // Warmup: one window posted and completed, discarded —
                 // connection setup, pools and provider state are
                 // never inside a timed phase.
-                bench::stream_windows("fi_write warmup", w, w, &tx, &rx, post_one)?;
+                bench::stream_windows("fi_write warmup", w, w, &tx, &rx, |idx| {
+                    let offset = (idx % SLOTS) as usize * size;
+                    // SAFETY: send_buf stays valid and untouched until
+                    // the window's completions are read (the fi_write
+                    // contract).
+                    unsafe {
+                        ep.write(&send_buf[..size], dest, offset as u64, peer_key, op_ctx_ptr)
+                    }
+                })?;
+
+                // Repaint the sender's pattern, then time the stream.
+                for byte in send_buf.iter_mut() {
+                    *byte = pattern;
+                }
 
                 // Timed stream: posting + completion reads, only.
                 let t0 = Instant::now();
-                let samples = bench::stream_windows("fi_write", n, w, &tx, &rx, post_one)?;
+                let samples = bench::stream_windows("fi_write", n, w, &tx, &rx, |idx| {
+                    let offset = (idx % SLOTS) as usize * size;
+                    // SAFETY: send_buf stays valid and untouched until
+                    // the window's completions are read (the fi_write
+                    // contract).
+                    unsafe {
+                        ep.write(&send_buf[..size], dest, offset as u64, peer_key, op_ctx_ptr)
+                    }
+                })?;
                 let elapsed = t0.elapsed().as_secs_f64();
                 // Window rates (MB/s) over ALL windows.
                 let win_mb_s: Vec<f64> = samples
@@ -206,8 +233,13 @@ fn pe_main(role: u32) -> Result<(), Fail> {
                 let s = summarize(&win_mb_s);
                 let agg = n as f64 * size as f64 / elapsed / 1024.0 / 1024.0;
 
-                // End the size: flush (ordered after the writes on the
-                // same connection) and consume the ack before the next.
+                // End the size: flush, then consume the ack before the
+                // next size. The flush landing after every timed write
+                // is a PROVIDER OBSERVATION — rxm runs the writes and
+                // the tagged send through one ordered tcp msg_ep —
+                // not an fi_info WAW promise (the hinted record's
+                // max_order_waw_size is 0, the `rma_amo_ping` lesson);
+                // PE1's byte check is what catches a mis-order.
                 let mut ack_buf = [0u8; 8];
                 // SAFETY: locals stay valid until their completions
                 // are read (the trecv/tsend contracts).

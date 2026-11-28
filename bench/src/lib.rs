@@ -53,14 +53,18 @@ pub fn provider() -> String {
     std::env::var("FI_PROVIDER").unwrap_or_else(|_| "tcp;ofi_rxm".to_string())
 }
 
-/// Write straight to the real stdout/stderr file descriptors (the
-/// `tagged_ping` pattern): a PE hard-exits with `process::exit`, and
-/// anything buffered in the Rust-side handle could be lost.
+/// Write to the standard Rust stdout handle (the `tagged_ping`
+/// pattern): every write is a full record line ending in `\n`, and
+/// `Stdout`'s line buffering flushes it before returning — so
+/// nothing is left in a userspace buffer when the PE hard-exits
+/// with `process::exit` (which skips destructors and flushes). This
+/// is the ordinary `std::io::stdout()` handle, not a raw `write(2)`
+/// call: the inherited fd behind it IS the terminal either way.
 pub fn raw_stdout(s: &str) {
     let _ = std::io::stdout().write_all(s.as_bytes());
 }
 
-/// See [`raw_stdout`].
+/// See [`raw_stdout`] (same contract, the stderr handle).
 pub fn raw_stderr(s: &str) {
     let _ = std::io::stderr().write_all(s.as_bytes());
 }
@@ -386,9 +390,12 @@ pub unsafe fn recv_mr_wire(
     Ok(MrWire::from_bytes(&bytes))
 }
 
-/// Distribution summary of a sample set: nearest-rank percentiles
-/// over the FULL set — medians and spreads come from every rep, no
-/// trimming, no cherry-picking.
+/// Distribution summary of a sample set: percentiles selected by
+/// rank `round((n−1)·p/100)` over the FULL sorted set — a real
+/// sample value at that rank, never interpolated (this is what
+/// `summarize()` runs; it is not NIST's ceil-based nearest rank).
+/// Medians and spreads come from every rep, no trimming, no
+/// cherry-picking.
 #[derive(Clone, Copy, Debug)]
 pub struct Summary {
     pub n: usize,
@@ -401,9 +408,10 @@ pub struct Summary {
     pub max: f64,
 }
 
-/// Summarize `samples` (min / p10 / p25 / median / p75 / p90 / max,
-/// nearest-rank). Panics on an empty set — a phase that produced no
-/// samples is a harness bug and must fail loudly.
+/// Summarize `samples` (min / p10 / p25 / median / p75 / p90 / max).
+/// Each percentile is `sorted[round((n−1)·p/100)]` — the sample at
+/// that rank, no interpolation. Panics on an empty set — a phase
+/// that produced no samples is a harness bug and must fail loudly.
 pub fn summarize(samples: &[f64]) -> Summary {
     assert!(!samples.is_empty(), "summarize of an empty sample set");
     let mut sorted: Vec<f64> = samples.to_vec();
@@ -422,10 +430,4 @@ pub fn summarize(samples: &[f64]) -> Summary {
         p90: rank(90.0),
         max: sorted[sorted.len() - 1],
     }
-}
-
-/// Format one sample with 3 decimals, trimming to 2 when the unit is
-/// large (microseconds-class values keep sub-0.01 resolution).
-pub fn f3(v: f64) -> String {
-    format!("{v:.3}")
 }
