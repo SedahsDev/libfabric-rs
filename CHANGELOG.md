@@ -276,10 +276,11 @@
   compare: CSWAP/CSWAP_NE/MSWAP AND the ordered variants (CSWAP_LE/
   LT/GE/GT) valid (max_count 1018). This crate wraps only a typed
   subset (Write/Add; fetch Add/Read; compare Cswap). The probed-valid
-  ops this crate does NOT wrap (Min/Max, the bitwise ops, fetch
-  ATOMIC_READ, compare CSWAP_NE/MSWAP and the ordered variants) are
-  simply not surfaced — adding them is future work; other unwrapped
-  ops (the swaps on atomic/fetch) ARE provider-rejected. The
+  ops this crate does NOT wrap — Min/Max and the bitwise ops on both
+  atomic and fetch, fetch Write, and compare's CSWAP_NE/MSWAP plus
+  the ordered variants — are simply not surfaced; adding them is
+  future work. The unwrapped remainder (the swaps on atomic/fetch,
+  and ATOMIC_READ on the atomic family) IS provider-rejected. The
   `fi_*valid` probes are the runtime authority. The first draft of
   this entry claimed
   "everything else rejected"; the gate reviewer's live probe
