@@ -1,5 +1,78 @@
 # Changelog
 
+## v0.1.0-dev — Epic 6 PR: OSU-style microbenchmarks (both arches, numbers in-tree)
+
+### Added
+
+- **`bench` workspace member (`bench/`)** — the v1 done-line
+  deliverable: OSU-style multi-process microbenchmarks running on this
+  crate, measuring **wrapper + provider** (what a `libfabric-rs` user
+  gets), not libfabric internals. Four bins (`bench/src/bin/`), a
+  shared harness lib (`bench/src/lib.rs`):
+
+  - `osu_latency` — tagged ping-pong (`fi_tsend`/`fi_trecv`),
+    per-rep RTT/2 over 10 000 reps/size (sizes 0/8/64/512/4096/65536)
+    after 1 000×8B global + 200/size warmup. PE1 asserts every
+    payload's length + lead byte every rep.
+  - `osu_bw` — unidirectional `fi_write` stream into the peer's MR
+    (key exchange via the `rma_amo_ping` `MrWire` pattern), windows of
+    posts + completion reads (`512 KiB/size` clamped [1,64]), one
+    flush/ack per size, sizes 4 KiB…1 MiB. Target PE `read_volatile`
+    verifies **every covered byte** each size before acking.
+  - `osu_bibw` — both PEs `fi_write`-streaming into each other
+    simultaneously (symmetric, wait-free flush/ack exchange; the ack
+    carries the peer's elapsed ns for the symmetry check). Combined
+    2× rate, sizes 64 KiB…1 MiB, both sides verify.
+  - `osu_atomic` — `fi_atomic` FI_SUM i64 (+1) add rate on a remote
+    cell, 10 240 adds in 64-post windows; warmup adds land in a
+    scratch cell; PE0 verifies the cell equals exactly 10 240.
+
+- **Honest harness discipline (`bench/src/lib.rs`)** — the
+  `tagged_ping` self-spawning pattern (both PEs of the run spawned by
+  the parent, roles via env, temp-file address handshake, forced
+  `FI_PROVIDER`, default `tcp;ofi_rxm`), inherited stdio so the
+  measuring PE's tables go straight to the terminal, `-FI_EAGAIN`
+  retry with progress-polling (stream variant drains expected
+  completions mid-window instead of failing), `FI_PROGRESS_MANUAL`
+  priced into every timed phase, warmup outside every timed phase,
+  nearest-rank percentile summaries over the FULL sample sets — no
+  trimming, no cherry-picking.
+
+- **Numbers on BOTH charter arches, committed in-tree** —
+  `bench/results/beast-*` (x86_64, libfabric 1.22.0) and
+  `bench/results/spark-*` (aarch64 GB10, libfabric 1.22.0), same-node
+  loopback runs of the identical release binaries. Headlines:
+  latency 4.5/24.2 µs (8 B/64 KiB, Beast) vs 7.5/26.5 µs (Spark);
+  RMA write 8.3 GB/s (Beast) vs 10.0 GB/s (Spark) at 512 KiB;
+  bidirectional 4.5 GB/s (Beast, noisy host) vs 11.4 GB/s (Spark);
+  atomic add ~0.2 ops/µs on both (the fully-synchronous per-op cost
+  of the crate's completion model — stated honestly, not as a
+  provider saturation rate).
+
+- **`BENCHES.md`** — methodology (reps, warmup, medians, window
+  model, progress-driving cost), environment table for both arches,
+  the full side-by-side number tables with distributions, the
+  verification story per bench, and the one caveat set (no CPU
+  pinning, no turbo control, window=1 tail variance, recorded
+  anomalies reported as measured). `README.md` gains a benchmark
+  summary table pointing at it.
+
+### Changed
+
+- Root `Cargo.toml`: workspace members += `bench` (publish = false;
+  path-deps on `libfabric-rs` + `fi-sys` only). `Cargo.lock` updated.
+- `README.md`: Benchmarks (Epic 6) section.
+
+### Gates
+
+- Beast: `cargo fmt --check`, `cargo clippy --all-targets -D warnings`,
+  `RUSTDOCFLAGS=-D warnings cargo doc --no-deps`, `cargo test
+  --test-threads=1` (35 tests + 14 doctests) — all green.
+- Spark (aarch64, rustc 1.100.1): doc + full test suite green;
+  fmt/clippy components not installed there (CI runs them on hosted
+  x86_64 runners).
+
+
 ## v0.1.0-dev — PR #1: scaffold/init
 
 ### Added

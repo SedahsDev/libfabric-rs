@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["fi-sys", "libfabric-rs"]
+members = ["fi-sys", "libfabric-rs", "bench"]
 
 [workspace.package]
 version = "0.1.0"

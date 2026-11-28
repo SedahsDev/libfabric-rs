@@ -1,0 +1,4 @@
+PE0: provider tcp;ofi_rxm fabric 192.168.5.0/24 domain enp6s0 caps 0x18000000013f1e
+PE1: provider tcp;ofi_rxm fabric 192.168.5.0/24 domain enp6s0 caps 0x18000000013f1e
+PE0 OK
+PE1 OK

@@ -1,0 +1,10 @@
+# lfrs-bench osu_latency — provider tcp;ofi_rxm, 2 PEs self-spawned, warmup 1000x8B + 200/size, 10000 reps/size
+# latency = per-rep RTT / 2, us; distribution = nearest-rank percentiles over ALL reps
+# bytes      p10       p25       median    p75       p90       min       max
+0            5.432     5.600     7.544     8.296     8.488     4.824     29.640
+8            5.456     5.608     7.488     8.184     8.368     4.920     1553.043
+64           5.416     5.576     7.496     8.288     8.472     4.816     24.200
+512          4.920     5.024     5.279     5.536     5.728     4.456     33.952
+4096         5.888     6.064     6.296     6.560     6.824     5.312     31.664
+65536        25.256    25.784    26.464    27.200    27.936    23.664    64.279
+# PE1 asserted every payload's length and lead byte on every rep
