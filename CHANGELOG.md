@@ -1,5 +1,161 @@
 # Changelog
 
+## v0.1.0-dev — Epic 6 PR: OSU-style microbenchmarks (both arches, numbers in-tree)
+
+### Added
+
+- **`bench` workspace member (`bench/`)** — the v1 done-line
+  deliverable: OSU-style multi-process microbenchmarks running on this
+  crate, measuring **wrapper + provider** (what a `libfabric-rs` user
+  gets), not libfabric internals. Four bins (`bench/src/bin/`), a
+  shared harness lib (`bench/src/lib.rs`):
+
+  - `osu_latency` — tagged ping-pong (`fi_tsend`/`fi_trecv`),
+    per-rep RTT/2 over 10 000 reps/size (sizes 0/8/64/512/4096/65536)
+    after 1 000×8B global + 200/size warmup. PE1 asserts every
+    payload's length + lead byte every rep.
+  - `osu_bw` — unidirectional `fi_write` stream into the peer's MR
+    (key exchange via the `rma_amo_ping` `MrWire` pattern), windows of
+    posts + completion reads (`512 KiB/size` clamped [1,64]), one
+    flush/ack per size, sizes 4 KiB…1 MiB. Target PE `read_volatile`
+    verifies **every covered byte** each size before acking.
+  - `osu_bibw` — both PEs `fi_write`-streaming into each other
+    simultaneously (symmetric, wait-free flush/ack exchange; the ack
+    carries the peer's elapsed ns for the symmetry check). Combined
+    2× rate, sizes 64 KiB…1 MiB, both sides verify.
+  - `osu_atomic` — `fi_atomic` FI_SUM i64 (+1) add rate on a remote
+    cell, 10 240 adds in 64-post windows; warmup adds land in a
+    scratch cell; PE0 verifies the cell equals exactly 10 240 and
+    prints the whole record (PE1 ships its measurements in the done
+    message — one process owns the `.txt`).
+
+- **Honest harness discipline (`bench/src/lib.rs`)** — the
+  `tagged_ping` self-spawning pattern (both PEs of the run spawned by
+  the parent, roles via env, temp-file address handshake, forced
+  `FI_PROVIDER`, default `tcp;ofi_rxm`), inherited stdio so the
+  measuring PE's tables go straight to the terminal, `-FI_EAGAIN`
+  retry with progress-polling (stream variant drains expected
+  completions mid-window instead of failing), `FI_PROGRESS_MANUAL`
+  priced into every timed phase, warmup outside every timed phase,
+  percentile summaries by rank `round((n−1)·p/100)` over the FULL
+  sample sets — no trimming, no cherry-picking.
+
+- **Numbers on BOTH charter arches, committed in-tree** —
+  `bench/results/beast-*` (x86_64, libfabric 1.22.0) and
+  `bench/results/spark-*` (aarch64 GB10, libfabric 1.22.0), same-node
+  loopback runs of the identical release binaries. Headlines:
+  latency 4.3/24.7 µs (8 B/64 KiB, Beast) vs 7.3/26.1 µs (Spark);
+  RMA write 8.3 GB/s (Beast) vs 10.0 GB/s (Spark) at 512 KiB;
+  bidirectional 4.5 GB/s (Beast, noisy host) vs 11.4 GB/s (Spark);
+  atomic add ~0.2 ops/µs on both (the fully-synchronous per-op cost
+  of the crate's completion model — stated honestly, not as a
+  provider saturation rate).
+
+- **`BENCHES.md`** — methodology (reps, warmup, medians, window
+  model, progress-driving cost), environment table for both arches,
+  the full side-by-side number tables with distributions, the
+  verification story per bench, and the one caveat set (no CPU
+  pinning, no turbo control, window=1 tail variance, recorded
+  anomalies reported as measured). `README.md` gains a benchmark
+  summary table pointing at it.
+
+### Changed
+
+- Root `Cargo.toml`: workspace members += `bench` (publish = false;
+  path-deps on `libfabric-rs` + `fi-sys` only). `Cargo.lock` updated.
+- `README.md`: Benchmarks (Epic 6) section.
+
+### Gates
+
+- Beast: `cargo fmt --check`, `cargo clippy --all-targets -D warnings`,
+  `RUSTDOCFLAGS=-D warnings cargo doc --no-deps`, `cargo test
+  --test-threads=1` (21 tests + 14 doctests) — all green (default
+  environment; Beast's enumeration has no ucx provider).
+- Spark (aarch64, rustc 1.100.1): `RUSTDOCFLAGS=-D warnings cargo doc
+  --no-deps --locked` green; the four bench binaries all exit 0 (the
+  harness pins `FI_PROVIDER` on both PEs by construction). The
+  earlier claim that the whole suite runs green on Spark is
+  RETRACTED (see the fix-round section: a default-env run SIGSEGVs in
+  Spark's ucx provider — a defect outside this diff — and a
+  provider-pinned run is not an
+  equivalent gate: five enumeration/matrix tests fail under
+  `FI_PROVIDER=tcp;ofi_rxm` on BOTH arches). The suite's aarch64
+  coverage is the doc gate, the pinned bench runs, and CI's hosted
+  x86_64 test jobs; fmt/clippy components are not installed on Spark
+  (CI runs them on hosted x86_64 runners).
+
+### Gate-review fix round (head after b68a6216)
+
+The gate review of PR #6 (`REQUEST_CHANGES` on b68a6216) found four
+blockers plus a not-blocker set; this round fixes all of them on the
+same branch, and every cited number below is verbatim from an
+existing raw column under `bench/results/`.
+
+**Citations the raw files do not contain (blocker).** BENCHES.md's
+bibw note claimed a Beast 512 KiB p10–p90 whose upper end matched no
+raw cell of that file; the row reads p10 1735.66 / p90 4659.70 MB/s
+(1.7–4.7 GB/s). The bw note claimed a "slow first window" with
+"its own p90 8549 MB/s"; the raw file has no per-window order, so
+"first" was not a measurement — the note now cites the columns that
+exist (agg 6494.06, median 8260.43, p10 2689.74, p90 8549.05 at the
+Beast 1 MiB row).
+
+**The set-wide medians claim was an `osu_latency`-only fact
+(blocker).** README and the PR body described the whole recorded set
+as medians over every rep; `osu_bw`/`osu_bibw` are windowed
+aggregates and `osu_atomic` is 160 windows × 64 adds. The sentences
+now say that; the table digits were never wrong (the raw files were
+always windowed aggregates).
+
+**The gates paragraph did not survive contact with the machine
+(blocker).** Beast's suite is 21 tests + 14 doctests (the original
+35+14 form had already summed the doctests in and then counted them
+again). Spark's suite-green claim was not reproducible, and the honest
+resolution is retraction, not pinning: measured on the fix-round
+head, a default-env `cargo test` on Spark dies with signal 11 in the
+ucx provider its `fi_info` enumeration lists first (`Av::lookup` →
+`ucx_av_lookup` → memcpy from NULL, len 1024 — a provider defect
+outside this diff), and a `FI_PROVIDER=tcp;ofi_rxm` pinned run is not
+an equivalent gate either: the provider-matrix tests assert over the
+full default enumeration, and the same five tests
+(`getinfo_enumerates_providers`, `srx_…`, `sep_…`, both
+`collective_…`) fail under the pin on BOTH arches (12/17 lib tests
+pass pinned on Spark). The corrected Gates above state exactly what
+runs where.
+
+**The `osu_atomic` record was racy (blocker).** Both PEs wrote the
+result to unsynced inherited stdout, and the committed records prove
+the race (the verification line landed first in one run, between
+banner and aggregate in another). Fixed by construction: PE1 ships
+its measured record (aggregate, elapsed, full distribution) inside
+the 80-byte done message (`RecordWire`, size-asserted), and PE0 — the
+verifying PE — prints the whole `.txt` after the exact-sum assert;
+PE1 never writes the record. Re-run twice on BOTH arches: the record
+is now one process's four lines in a fixed order (numbers move with
+the host; the shape does not). The committed
+`{beast,spark}-osu_atomic.txt` are the new clean records.
+
+**Same-pass fixes (the review's not-blockers).** `osu_bw` now writes
+with the EXCHANGED peer key (both sides request 0x1234 and assert
+it, so the recorded runs moved data — but the wire, not the local
+registration, names the peer's MR). The bw/bibw warmups paint the
+bit-flipped pattern, so the post-stream byte checks prove the timed
+writes rather than warmup leftovers (the `osu_atomic` scratch-cell
+lesson, applied to the streams). The flush/done "ordered after the
+writes" comments now say provider observation — rxm runs both
+through one ordered tcp msg_ep, and the hinted record's
+`max_order_waw_size` is 0 — like `rma_amo_ping`. The percentile text
+names the formula `summarize()` actually runs
+(`sorted[round((n−1)·p/100)]`, not NIST's ceil-based nearest rank)
+in the harness docs, BENCHES.md and the latency banner; the latency
+records were re-run on both arches to carry the corrected banner,
+and every latency-derived table (BENCHES.md, README, PR body) was
+regenerated from the new raw files. `raw_stdout`'s doc now matches
+its body (the std handle with line-buffered flush, not a raw fd),
+the unused `f3()` helper is gone, and `BENCHES.md` ends with a
+newline.
+
+
 ## v0.1.0-dev — PR #1: scaffold/init
 
 ### Added

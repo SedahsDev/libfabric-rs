@@ -1,0 +1,4 @@
+PE0: provider tcp;ofi_rxm fabric 172.19.0.0/16 domain br-5e642b6dc6ec
+PE1: provider tcp;ofi_rxm fabric 172.19.0.0/16 domain br-5e642b6dc6ec
+PE0 OK
+PE1 OK
