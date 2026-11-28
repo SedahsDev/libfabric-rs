@@ -89,8 +89,11 @@ pub struct EqEntry {
     /// while the join event is actually a 24-byte `fi_eq_entry`
     /// (`{fid, context, data}`, prov/coll/src/coll_coll.c
     /// `coll_join_comp`). `fid` is the first field of both structs,
-    /// so the pointer read below is correct; the `context`/`data`
-    /// tail is carried in [`EqEntry::data`] rather than typed.
+    /// so the pointer read below is correct. The `context`
+    /// (offset 8) sits INSIDE that header — the reader loads it as
+    /// `fi_eq_cm_entry::info` and drops it — and `data` is only
+    /// whatever bytes the provider wrote past offset 16 (the join
+    /// event leaves them zeroed).
     ///
     /// For [`EqEvent::JoinComplete`] this is **NOT** the `fid_mc`
     /// the caller's join returned: 1.22.0's `coll_join_comp` writes

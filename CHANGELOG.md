@@ -701,9 +701,10 @@ now returns a dedicated **`CollEp`** (the only type with a
 asserted by a compile_fail doctest), the constructor mandatorily
 binds the EQ before enable, and it also refuses cap-less info
 because ANY join on a cap-less rxm ep is signal 11, non-NULL set
-included (fix-probe N2 — the leg pass C skipped; `rxm_join_coll`
-derefs the NULL `util_coll_ep`, prov/rxm/src/rxm_ep.c). The recorded
-caps bit stays as defense-in-depth inside the join.
+included (fix-probe N2 — a cap-less EP on the CAPS DOMAIN, the
+shape pass C's rxm_no_coll skip sidestepped; `rxm_join_coll` derefs
+the NULL `util_coll_ep`, prov/rxm/src/rxm_ep.c). The recorded caps
+bit stays as defense-in-depth inside the join.
 
 **The query inversion (blocker).** `fi_query_collective`'s `op`
 and `datatype` are INPUTS (fi_collective.3: barrier wants
@@ -725,10 +726,12 @@ max_members `2147483647` for every answering op.
 **Same-pass fixes.**
 
 - The cap-less rxm join cell in the matrix above no longer claims
-  "ENOSYS + NULL-set segfaults": pass C skipped every join on that
-  stack, and the re-probe shows any join there (and on a cap-less
-  ep of the caps domain) is signal 11 (fix-probe N2). The NULL-set
-  segfault is a different function, on the caps stack
+  "ENOSYS + NULL-set segfaults": pass C skipped every join on the
+  rxm stacks (its rxm_no_coll check — not an av_set fact; the
+  cap-less stack's own `fi_av_set` is ENOSYS besides). Fix-probe N2
+  measured the OTHER shape — a cap-less EP on the CAPS domain —
+  and any join there is signal 11. The NULL-set segfault is a
+  different function, on the caps stack
   (`coll_join_collective`, prov/coll/src/coll_coll.c).
 - `EqEntry::fid` no longer claims identity with the returned `Mc`:
   the join event is a 24-byte `fi_eq_entry` read through a 16-byte
