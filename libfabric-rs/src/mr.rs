@@ -72,9 +72,13 @@ pub struct MrAttr {
 }
 
 impl MrAttr {
-    /// Attributes granting `access` (see [`MrAccess`]), offset 0,
-    /// requested_key 0, context NULL. Every other field has a builder
-    /// method below.
+    /// Attributes granting `access` (see [`MrAccess`]), requested_key
+    /// 0, context NULL. The other settable fields have builder methods
+    /// below. There is deliberately NO `offset()` builder:
+    /// `fi_mr_attr.offset` is RESERVED and must be 0 (fi_mr.3), so this
+    /// crate has no offset field and always passes 0 — the registered
+    /// range is the buffer you hand to the constructor (the iov IS the
+    /// range).
     pub fn new(access: MrAccess) -> MrAttr {
         MrAttr {
             access,
@@ -144,10 +148,11 @@ impl MrAttr {
 /// write is not a Rust write — the buffer's address escapes into
 /// `fi_mr_regattr` when the MR is created, and the peer's writes land
 /// through the provider, invisible to Rust's aliasing model. Reading
-/// the target afterwards (as this crate's tests do) is sound only
-/// because the reads are FFI clobbers (`read_volatile`-style) or the
-/// cell is observed through `UnsafeCell`, not because the type system
-/// saw the mutation. Pinned `!Send + !Sync` (charter discipline,
+/// the target afterwards is NOT blessed by the type system: the
+/// provider's DMA write is invisible to Rust's abstract machine, so
+/// robust code reads through `read_volatile` (or observes the cell via
+/// `UnsafeCell`). This crate's tests do exactly that — `read_volatile`
+/// FFI-clobber reads of the peer-written target. Pinned `!Send + !Sync` (charter discipline,
 /// `src/threading_assert.rs`): no FI_THREAD_* promise is made, so safe
 /// code may not move or share an `Mr` across threads.
 pub struct Mr<'d> {
@@ -185,6 +190,10 @@ impl<'d> Domain<'d> {
         // are all documented as permitted; `fid` is a valid out-pointer
         // and stays NULL on failure.
         let rc = unsafe {
+            assert!(
+                !buf.is_empty(),
+                "fi_mr.3: registration length must be > 0 (got an empty buffer)"
+            );
             fi_sys::bindings::fi_shim_mr_reg(
                 self.as_ptr(),
                 buf.as_ptr() as *const c_void,
@@ -209,13 +218,18 @@ impl<'d> Domain<'d> {
     /// Register `buf` from full attributes (`fi_mr_regattr`, flags 0):
     /// the attribute-struct form real libfabric code also uses. The
     /// registered range is the whole of `buf` (single iov); `attr`
-    /// selects access, offset, requested key and context
+    /// selects access, requested key and context (the raw struct's
+    /// offset is reserved: always 0, no builder)
     /// ([`MrAttr`]).
     ///
     /// SAFETY contract: as for [`Domain::mr_reg`] — libfabric reads the
     /// attribute struct and the iov during the call only; the buffer
     /// must outlive the returned `Mr`.
     pub fn mr_regattr(&'d self, buf: &[u8], attr: &MrAttr) -> Result<Mr<'d>, Error> {
+        assert!(
+            !buf.is_empty(),
+            "fi_mr.3: registration length must be > 0 (got an empty buffer)"
+        );
         // The iov and attr borrow `buf`/`attr` for the duration of the
         // call only (fi_mr_regattr copies what it needs).
         let iov = fi_sys::bindings::iovec {

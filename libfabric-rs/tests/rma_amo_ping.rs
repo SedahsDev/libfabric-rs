@@ -198,10 +198,15 @@ fn run_pe(role: u32) -> ! {
 
 /// The target buffer as bytes (the legs address it by byte offset;
 /// the u64 array keeps the i64/u64 cells aligned).
-fn target_bytes(target: &[u64; 8]) -> &[u8] {
-    // SAFETY: [u64; 8] is 64 readable, 8-aligned bytes; reading them as
-    // u8 aliases nothing mutable at this point.
-    unsafe { std::slice::from_raw_parts(target.as_ptr() as *const u8, 64) }
+fn target_bytes(target: &[u64; 8]) -> Vec<u8> {
+    // The peer writes this memory through the provider's DMA — invisible
+    // to Rust's abstract machine — so every read here is a read_volatile
+    // FFI clobber (per the Mr CONTRACT in src/mr.rs), not an ordinary
+    // read of an immutable local.
+    (0..8)
+        .map(|i| unsafe { std::ptr::read_volatile(&target[i]) } as u64)
+        .flat_map(u64::to_le_bytes)
+        .collect()
 }
 
 /// One PE. The whole object stack lives in this function as locals
@@ -304,7 +309,14 @@ fn pe_main(role: u32) -> Result<(), Fail> {
                 MrAccess::READ | MrAccess::WRITE | MrAccess::REMOTE_READ | MrAccess::REMOTE_WRITE,
             )
             .requested_key(0x1234);
-            let mr = domain.mr_regattr(target_bytes(&target), &attr)?;
+            // The MR must cover the ORIGINAL target array (not a
+            // read_volatile snapshot — that would be a heap copy at a
+            // different address). Borrow the array's own bytes.
+            // SAFETY: [u64; 8] is 64 readable, 8-aligned bytes of
+            // `target`, borrowed for `target`'s lifetime.
+            let target_as_bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(target.as_ptr() as *const u8, 64) };
+            let mr = domain.mr_regattr(target_as_bytes, &attr)?;
             let key = mr.key();
             // mr_mode 0 (no FI_MR_PROV_KEY): the requested key is THE
             // key. A provider with FI_MR_PROV_KEY would assign its own
@@ -314,14 +326,14 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             assert_eq!(key, 0x1234, "rxm (mr_mode 0) must honor requested_key");
             raw_stderr(&format!(
                 "PE0: target vaddr={:#x} key={key:#x} desc={:?}\n",
-                target_bytes(&target).as_ptr() as usize,
+                target.as_ptr() as usize,
                 mr.desc()
             ));
 
             // Publish the addressing pair. PE1 posts its receive
             // first (its side runs the same sequence below/above).
             let wire = MrWire {
-                base_vaddr: target_bytes(&target).as_ptr() as u64,
+                base_vaddr: target.as_ptr() as u64,
                 key,
             };
             // SAFETY: key_wire is this function's local; it stays
@@ -678,7 +690,8 @@ fn check_leg(leg: u32, target: &[u64; 8]) {
 /// The i64 cell at u64-slot `idx` of the target (same bytes, read as
 /// i64 — the atomic legs' datatype).
 fn tb_i64(target: &[u64; 8], idx: usize) -> i64 {
-    target[idx] as i64
+    // read_volatile per the Mr CONTRACT: the cell is peer-written via DMA.
+    unsafe { std::ptr::read_volatile(&target[idx]) as i64 }
 }
 
 /// PE1's per-leg protocol channels: the ack/go message buffers, their
