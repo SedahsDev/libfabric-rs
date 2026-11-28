@@ -149,7 +149,9 @@ pub struct CqErrEntry {
     pub err: Error,
     /// Provider-specific error detail (`prov_errno`).
     pub prov_errno: i32,
-    /// Provider error data (`err_data`), readable for `err_data_size`
+    /// Provider error data (`err_data`), readable for `err_data_size`.
+    /// CONTRACT: valid only until the NEXT CQ read (the C header's
+    /// lifetime rule) — copy out anything that must outlive it.
     /// bytes.
     pub err_data: *mut std::os::raw::c_void,
     /// Size of `err_data` in bytes (`err_data_size`).
@@ -169,7 +171,14 @@ impl From<fi_sys::bindings::fi_cq_err_entry> for CqErrEntry {
             data: e.data,
             tag: e.tag,
             olen: e.olen,
-            err: Error(e.err),
+            // fi_cq.3: `err` is a POSITIVE fabric errno, not the
+            // negative fi_* return this crate's `Error` holds (the
+            // sign convention Error's docs and every constructor
+            // here follow). Negate on the way in so that
+            // `entry.err == Error(-FI_ETRUNC)` actually matches;
+            // `fi_strerror` forgives the sign either way, but
+            // `PartialEq` does not.
+            err: Error(-e.err),
             prov_errno: e.prov_errno,
             err_data: e.err_data,
             err_data_size: e.err_data_size,
