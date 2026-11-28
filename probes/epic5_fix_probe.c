@@ -16,9 +16,10 @@
  *   N1  the no-EQ caps endpoint: join accepted, then the first CQ pump
  *       segfaults (forked; the crash is a recorded signal, not a dead
  *       probe).
- *   N2  the cap-less default-view rxm endpoint: ANY join (non-NULL
- *       set) segfaults (forked) — pass C SKIPPED this leg, it does
- *       not answer -FI_ENOSYS.
+ *   N2  a cap-less EP on the CAPS domain (default-view record,
+ *       caps-domain AV): ANY join (non-NULL set) segfaults
+ *       (forked) — the shape pass C's rxm_no_coll skip
+ *       sidestepped, not measured.
  *   H*  per-name prov_name hints with FI_COLLECTIVE caps: "tcp"
  *       resolves to the tcp;ofi_rxm stack and answers rc=0 with
  *       FI_COLLECTIVE-caps records; named udp;ofi_rxd / shm /
@@ -239,8 +240,9 @@ static void noeq_cell(void)
 /* N2: a cap-less EP on the CAPS domain, with a set created on that
  * domain's AV — the exact scenario reachable from the wrapper (the
  * gate test's shape: everything for a join exists EXCEPT the ep's
- * own collective wiring). Pass C skipped this leg; the crash is not
- * an ENOSYS. */
+ * own collective wiring). Pass C's rxm_no_coll skip sidestepped
+ * this shape (it built the cap-less stack instead); the crash is
+ * not an ENOSYS. */
 static void capless_join_cell(void)
 {
 	struct stack s;

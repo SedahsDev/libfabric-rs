@@ -1230,9 +1230,11 @@ mod tests {
     /// (2) The constructor refusal, asserted here: `endpoint_coll`
     /// refuses CAP-LESS info with `-FI_ENOSYS` before the ep is
     /// created, because ANY join on a cap-less rxm ep segfaults
-    /// 1.22.0 — the non-NULL-set form included (fix-probe cell N2,
-    /// the leg the original probe's pass C skipped; `rxm_join_coll`
-    /// derefs the NULL `util_coll_ep`, prov/rxm/src/rxm_ep.c).
+    /// 1.22.0 — the non-NULL-set form included (fix-probe cell N2:
+    /// a cap-less EP on the CAPS domain, the shape pass C's
+    /// `rxm_no_coll` skip sidestepped rather than measured;
+    /// `rxm_join_coll` derefs the NULL `util_coll_ep`,
+    /// prov/rxm/src/rxm_ep.c).
     ///
     /// Only runnable where the caps stack exists; loud skip
     /// otherwise.

@@ -514,8 +514,12 @@ Beast (libfabric 1.22.0; installed providers: `tcp`, `tcp;ofi_rxm`,
   provider (the zeroed-attr form; the fix-probe Q tail shows the
   typed-input form answers the same); `fi_av_set` is `-FI_ENOSYS`;
   `fi_join_collective` is `-FI_ENOSYS` on tcp, rxd, shm, sockets,
-  sm2 — the probe SKIPPED the join on the cap-less rxm stack (the
-  re-probe below shows why: it is a segfault, not an ENOSYS); the ep
+  sm2 — the probe SKIPPED the join on the rxm stacks (its
+  `rxm_no_coll` check — name plus cap; not an av_set fact): on the
+  cap-less stack the join call does not exist (`fi_av_set` there is
+  `-FI_ENOSYS`), and on the caps domain fix-probe N2 (a cap-less EP
+  on that domain, the other shape) shows any join is a segfault,
+  not an ENOSYS; the ep
   collective ops table is NULL (tcp, rxd, shm, sockets, sm2) or the
   `fi_coll_no_*` stub table (rxm's default-view eps: `fi_barrier`
   returns `-FI_ENOSYS`, safely).
@@ -667,7 +671,8 @@ ENOSYS matrix for every other provider.
 | provider | default view | `FI_COLLECTIVE`-hinted (named) | query | av_set | join | group ops |
 |---|---|---|---|---|---|---|
 | `tcp` | no caps | named `tcp` hint → rc 0, `tcp;ofi_rxm` caps records (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
-| `tcp;ofi_rxm` (cap-less stack) | no caps | — | ENOSYS×9 | ENOSYS | not measured (the stack's own `fi_av_set` is ENOSYS — no join call exists; pass C skipped this leg for exactly that reason). **A cap-less EP on the CAPS domain** is the shape that crashes: **any join is signal 11** (fix-probe N2) — closed by the `endpoint_coll` cap refusal | stub table → ENOSYS |
+| `tcp;ofi_rxm` (cap-less stack) | no caps | — | ENOSYS×9 | ENOSYS | join **not measured** (the stack's own `fi_av_set` is ENOSYS — no join call exists; pass C skipped it on its `rxm_no_coll` check, not on this fact) | stub table → ENOSYS |
+| `tcp;ofi_rxm` (cap-less EP on the caps domain) | — | — | — | **works** | **any join segfaults**, non-NULL set included: signal 11 (fix-probe N2; `rxm_join_coll` derefs the NULL `util_coll_ep`, prov/rxm/src/rxm_ep.c) — closed by `endpoint_coll`'s cap refusal | stub table → ENOSYS |
 | `tcp;ofi_rxm` (**caps stack**) | — | **YES** | 5 ops `0` / 4 ENOSYS (fix-probe Q, typed inputs) | **works** | **works** (EQ event) | **barrier/barrier2/broadcast/allreduce/allgather/scatter work; alltoall/reduce/reduce_scatter/gather ENOSYS** |
 | `udp;ofi_rxd` | no caps | named hint → `-FI_ENODATA` (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
 | `shm` | no caps | named hint → `-FI_ENODATA` (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
