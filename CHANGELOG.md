@@ -225,8 +225,10 @@
   closed in `Drop` via `fi_close`, borrowing its `Domain` so the close
   order — MR before domain — is borrow-checked). `MrAccess` (the
   FI_READ/FI_WRITE/FI_RECV/FI_SEND/FI_REMOTE_READ/FI_REMOTE_WRITE
-  access bits, `|`-composable), `MrAttr` (offset/requested_key/context
-  builder mirroring `fi_mr_attr`), and the accessors: `Mr::key`
+  access bits, `|`-composable), `MrAttr` (requested_key/context
+  builder mirroring `fi_mr_attr` — the raw struct's `offset` is
+  reserved, always 0, and deliberately has no builder), and the
+  accessors: `Mr::key`
   (`fi_mr_key` — the value a remote peer addresses the region with),
   `Mr::desc` (`fi_mr_desc` — documented as provider-LOCAL: a remote
   peer never uses it, fi_rma.3), `Mr::len`. The SAFETY docs state what
@@ -273,9 +275,13 @@
   2036); fetch additionally ATOMIC_READ; swaps rejected on both.
   compare: CSWAP/CSWAP_NE/MSWAP AND the ordered variants (CSWAP_LE/
   LT/GE/GT) valid (max_count 1018). This crate wraps only a typed
-  subset (Write/Add; fetch Add/Read; compare Cswap) — the UNWRAPPED
-  ops are NOT provider-rejected; they are simply not surfaced, and
-  adding them is future work. The first draft of this entry claimed
+  subset (Write/Add; fetch Add/Read; compare Cswap). The probed-valid
+  ops this crate does NOT wrap (Min/Max, the bitwise ops, fetch
+  ATOMIC_READ, compare CSWAP_NE/MSWAP and the ordered variants) are
+  simply not surfaced — adding them is future work; other unwrapped
+  ops (the swaps on atomic/fetch) ARE provider-rejected. The
+  `fi_*valid` probes are the runtime authority. The first draft of
+  this entry claimed
   "everything else rejected"; the gate reviewer's live probe
   corrected it.
 
