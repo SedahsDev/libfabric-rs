@@ -23,12 +23,19 @@
 //! exposed yet: this crate's RMA surface is initiator-only.
 //!
 //! One counter may be bound to **multiple** endpoints (the credit /
-//! responder-counting pattern fi_cntr(3) names). That sharing — one RX
-//! counter bound to two endpoints, one TX counter to both — is
-//! exercised by the committed C probe (`probes/epic4_probe.c`,
-//! PROBE_SRX_MODE=cntrep and the default srx path), probed on
-//! `sockets`, `tcp`, `tcp;ofi_rxm` and `shm` (1.22.0 on Beast); the
-//! Rust multi-process test (`tests/cntr_srx_ping.rs`) uses
+//! responder-counting pattern fi_cntr(3) names), exercised by the
+//! committed C probe (`probes/epic4_probe.c`, 1.22.0 on Beast):
+//! - cntrep mode binds one RX counter and one TX counter to two
+//!   endpoints (bringup rc=0 on `sockets`, `tcp`, `tcp;ofi_rxm`,
+//!   `shm`); its exchange is ep0->ep1 only, so it proves the BINDS
+//!   and ep1-side counting, not that both endpoints' receives count.
+//! - the default srx path (SOCKETS ONLY) binds the RX counter to two
+//!   srx-bound endpoints and the TX counter to ep0 alone: the shared
+//!   RX counter reads 1 after the ping (ep1) and 2 after the pong
+//!   (ep0) — the one run where a shared counter demonstrably counts
+//!   BOTH endpoints' receives.
+//!
+//! The Rust multi-process test (`tests/cntr_srx_ping.rs`) uses
 //! PER-ENDPOINT counter pairs so it observes which endpoint
 //! received, and is not the witness for the sharing pattern.
 
