@@ -60,6 +60,32 @@ libfabric API **1.22 only** (charter baseline; the version Beast and Spark run).
 
 Tiered like ucx-rs (`.github/workflows/ci.yml`): Tier 0 fmt/clippy/test/doc, an MSRV job, and a Tier 1 bindgen+version-guard job (with a negative guard test). Hosted runners are x86_64; aarch64 is covered on Spark (GB10) in later epics per the charter.
 
+## Benchmarks (Epic 6)
+
+OSU-style multi-process microbenchmarks ship in-repo as the `bench`
+workspace member (`cargo run -p bench --release --bin <name>`):
+`osu_latency` (tagged ping-pong), `osu_bw` (RMA write stream),
+`osu_bibw` (bidirectional RMA), `osu_atomic` (remote atomic add rate).
+They measure the wrapper + provider (default `tcp;ofi_rxm`,
+`FI_PROVIDER` overrides), self-spawning two PEs per run.
+
+Recorded numbers on **both charter arches** — Beast (x86_64) and Spark
+(aarch64 GB10), libfabric 1.22.0, same-node loopback runs. Only
+`osu_latency` reports per-rep medians (10 000 reps/size);
+`osu_bw`/`osu_bibw`/`osu_atomic` report windowed aggregates (rates
+over the whole timed stream, per-window distributions beside them —
+`osu_atomic` is 160 windows × 64 adds). Raw outputs are committed
+under `bench/results/`:
+
+| Bench | Beast (x86_64) | Spark (aarch64) |
+| --- | --- | --- |
+| `osu_latency` 8 B → 64 KiB | 4.3 → 24.7 µs median half-RTT | 7.3 → 26.1 µs median half-RTT |
+| `osu_bw` 512 KiB aggregate | 8 303 MB/s | 10 009 MB/s |
+| `osu_bibw` 512 KiB aggregate (both directions) | 4 508 MB/s | 11 387 MB/s |
+| `osu_atomic` aggregate | 0.209 ops/µs | 0.185 ops/µs |
+
+Methodology, distributions, verification and caveats: **`BENCHES.md`**.
+
 ## License
 
 Dual MIT OR Apache-2.0 (see `LICENSE-MIT`, `LICENSE-APACHE`).

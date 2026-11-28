@@ -1,0 +1,13 @@
+[package]
+name = "bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "OSU-style multi-process microbenchmarks for the libfabric-rs wrapper"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+libfabric-rs = { path = "../libfabric-rs" }
+fi-sys = { path = "../fi-sys" }

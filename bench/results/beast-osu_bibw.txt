@@ -1,0 +1,8 @@
+# lfrs-bench osu_bibw — provider tcp;ofi_rxm, 2 PEs self-spawned symmetric, 1 warmup window, msgs = 64 MiB/size clamped to [100,2000], window = 512 KiB/size clamped to [1,64], one flush/ack per size
+# bytes     msgs   window MB/s(agg 2x) median    p10       p90       peer(s)
+65536      1024   8      7574.58      4030.80    2891.23    5632.03    0.024     
+131072     512    4      6034.50      4555.52    2901.31    6449.45    0.015     
+262144     256    2      7741.92      4969.68    2330.39    6252.97    0.019     
+524288     128    1      4508.12      2110.26    1735.66    4659.70    0.029     
+1048576    100    1      4517.60      2183.71    2096.82    2360.26    0.044     
+# both PEs verified every covered target byte each size (4-slot rotation)
