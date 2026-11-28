@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["fi-sys", "libfabric-rs"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021" # staying on 2021 to maintain compatibility with downstream crates in the ecosystem
+rust-version = "1.78"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SedahsDev/libfabric-rs"
+homepage = "https://github.com/SedahsDev/libfabric-rs"
+
+[workspace.dependencies]
+libc = "0.2"
+static_assertions = "1.1"
