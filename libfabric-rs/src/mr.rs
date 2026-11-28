@@ -64,7 +64,9 @@ impl std::ops::BitOrAssign for MrAccess {
 #[derive(Debug, Clone, Copy)]
 pub struct MrAttr {
     access: MrAccess,
-    offset: u64,
+    // `fi_mr_attr.offset` is reserved (must be 0, fi_mr.3): no field,
+    // no builder — `fill_raw` writes the literal 0. The iov IS the
+    // registered range.
     requested_key: u64,
     context: *mut c_void,
 }
@@ -76,18 +78,19 @@ impl MrAttr {
     pub fn new(access: MrAccess) -> MrAttr {
         MrAttr {
             access,
-            offset: 0,
             requested_key: 0,
             context: std::ptr::null_mut(),
         }
     }
 
-    /// The start offset of the registered range within the buffer
-    /// (`fi_mr_attr.offset`; most providers and callers leave it 0).
-    pub fn offset(mut self, offset: u64) -> MrAttr {
-        self.offset = offset;
-        self
-    }
+    // There is deliberately NO `offset()` builder: `fi_mr_attr.offset`
+    // is RESERVED and must be 0 (fi_mr.3: "This parameter is reserved
+    // for future use and must be 0"). The registered range is the iov
+    // itself — pass the sub-slice you want registered. (rxm copies the
+    // field through and adds it to incoming remote addresses on the
+    // atomic map, so a nonzero value is not a subrange start, it is a
+    // violated contract.) `MrAttr` carries no offset field at all;
+    // `fill_raw` writes the literal 0.
 
     /// The caller-requested MR key (`fi_mr_attr.requested_key`).
     /// Honored only by providers whose `mr_mode` does NOT include
@@ -116,7 +119,7 @@ impl MrAttr {
         raw.__bindgen_anon_1.mr_iov = iov as *const _;
         raw.iov_count = 1;
         raw.access = self.access.bits();
-        raw.offset = self.offset;
+        raw.offset = 0; // reserved, must be 0 (fi_mr.3) — no builder exists
         raw.requested_key = self.requested_key;
         raw.context = self.context;
     }
@@ -133,10 +136,18 @@ impl MrAttr {
 /// The CONTRACT it demands, which no type system can check for raw
 /// memory: the registered buffer must outlive the `Mr` and stay mapped
 /// and valid for the whole registration — the registration covers
-/// EXACTLY the bytes passed to the constructor (plus `offset`, if
-/// any), and a `free`/`munmap`/resize of that memory while the MR
-/// lives is undefined behavior at the provider's leisure (fi_mr.3,
-/// FI_MR_ALLOCATED). Pinned `!Send + !Sync` (charter discipline,
+/// EXACTLY the bytes passed to the constructor (the iov IS the range;
+/// `fi_mr_attr.offset` is reserved and this crate always passes 0), and
+/// a `free`/`munmap`/resize of that memory while the MR lives is
+/// undefined behavior at the provider's leisure (fi_mr.3,
+/// FI_MR_ALLOCATED). One more truth no type system checks: a REMOTE
+/// write is not a Rust write — the buffer's address escapes into
+/// `fi_mr_regattr` when the MR is created, and the peer's writes land
+/// through the provider, invisible to Rust's aliasing model. Reading
+/// the target afterwards (as this crate's tests do) is sound only
+/// because the reads are FFI clobbers (`read_volatile`-style) or the
+/// cell is observed through `UnsafeCell`, not because the type system
+/// saw the mutation. Pinned `!Send + !Sync` (charter discipline,
 /// `src/threading_assert.rs`): no FI_THREAD_* promise is made, so safe
 /// code may not move or share an `Mr` across threads.
 pub struct Mr<'d> {
@@ -263,8 +274,11 @@ impl Mr<'_> {
         self.len
     }
 
-    /// Always false: a zero-length region cannot be registered through
-    /// this crate (the constructors take a real `&[u8]`).
+    /// True only if a zero-length region was registered. The
+    /// constructors reject `len == 0` up front (fi_mr.3 requires
+    /// len > 0), so through this crate this is always false — but an
+    /// empty `&[u8]` IS a legal slice, so the constructors enforce it
+    /// rather than relying on this method.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

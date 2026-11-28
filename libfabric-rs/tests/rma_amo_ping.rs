@@ -25,9 +25,11 @@
 //! 0. `fi_write` "RMA WRITE" (9 bytes) into the target at offset 0.
 //! 1. `fi_inject_write` "INJECT" at offset 32, followed by a plain
 //!    1-byte write at offset 63 whose TX completion is the ordering
-//!    barrier (no completion exists for the inject; a later op's
-//!    completion on the same ordered connection proves the earlier
-//!    eager inject was delivered — the fabtests pattern).
+//!    barrier (no completion exists for the inject; on THIS provider
+//!    both ops go out the same tcp msg_ep, so a later op's completion
+//!    implies the earlier eager inject was delivered — the fabtests
+//!    pattern. NOTE: this is a provider-observation, not an fi_info
+//!    WAW promise; the hinted record's max_order_waw_size is 0).
 //! 2. `fi_read` the first 9 bytes back into PE1's buffer (the round
 //!    trip) — PE1 asserts the fetched bytes.
 //! 3. `fi_atomic` FI_ATOMIC_WRITE: i64 cell at offset 16 ← 100.
@@ -427,10 +429,12 @@ fn pe_main(role: u32) -> Result<(), Fail> {
 
             // Leg 1: inject_write at offset 32 (no completion by
             // design), then a plain 1-byte write at offset 63 whose
-            // TX completion is the ordering barrier — on the same
-            // ordered connection, a later op's completion implies the
-            // earlier eager inject was delivered (the fabtests
-            // pattern; tcp is a reliable, ordered transport).
+            // TX completion is the ordering barrier — on THIS provider
+            // both ops share one ordered tcp msg_ep, so a later op's
+            // completion implies the earlier eager inject was
+            // delivered (the fabtests pattern; provider observation,
+            // not an fi_info WAW promise — hinted record has
+            // max_order_waw_size 0).
             let inject_buf = *b"INJECT";
             let bang = *b"!";
             ep.inject_write(&inject_buf, dest, 32, key)?;
