@@ -265,11 +265,19 @@
   asserted equal; count 0 rejected), and `Ep::atomic_valid`/
   `fetch_atomic_valid`/`compare_atomic_valid` are the safe `fi_*`
   probes returning `Ok(max_count)` or the provider's rejection errno.
-  Rejections are errors, never UB: the observed 1.22.0 `tcp;ofi_rxm`
-  matrix (probed in C against the same ep) is documented on the probe
-  methods — atomic: Write/Add/Min/Max ok, Read + swaps rejected;
-  fetch: Write/Add/Min/Max/Read ok, swaps rejected; compare: CSWAP/
-  CSWAP_NE/MSWAP ok (max_count 1018), everything else rejected.
+  Rejections are errors, never UB: the `fi_*valid` probes are the
+  authority at runtime. The observed 1.22.0 `tcp;ofi_rxm` matrix
+  (live-probed, gate reviewer verified) — the provider supports MORE
+  than this crate wraps: atomic/fetch: Write/Add/Min/Max AND the
+  bitwise ops (PROD/LOR/LAND/BOR/BAND/LXOR/BXOR) all valid (max_count
+  2036); fetch additionally ATOMIC_READ; swaps rejected on both.
+  compare: CSWAP/CSWAP_NE/MSWAP AND the ordered variants (CSWAP_LE/
+  LT/GE/GT) valid (max_count 1018). This crate wraps only a typed
+  subset (Write/Add; fetch Add/Read; compare Cswap) — the UNWRAPPED
+  ops are NOT provider-rejected; they are simply not surfaced, and
+  adding them is future work. The first draft of this entry claimed
+  "everything else rejected"; the gate reviewer's live probe
+  corrected it.
 
 - **Hinted getinfo.** `FabricInfo::get_with_caps(caps)` (getinfo with
   `fi_allocinfo` hints, caps set, freed after the query) because the
