@@ -4673,3 +4673,71 @@ extern "C" {
         count: *mut usize,
     ) -> ::std::os::raw::c_int;
 }
+extern "C" {
+    pub fn fi_shim_cntr_open(
+        domain: *mut fid_domain,
+        attr: *mut fi_cntr_attr,
+        cntr: *mut *mut fid_cntr,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_cntr_read(cntr: *mut fid_cntr) -> u64;
+}
+extern "C" {
+    pub fn fi_shim_cntr_readerr(cntr: *mut fid_cntr) -> u64;
+}
+extern "C" {
+    pub fn fi_shim_cntr_add(cntr: *mut fid_cntr, value: u64) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_cntr_set(cntr: *mut fid_cntr, value: u64) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_cntr_wait(
+        cntr: *mut fid_cntr,
+        threshold: u64,
+        timeout: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_srx_context(
+        domain: *mut fid_domain,
+        attr: *mut fi_rx_attr,
+        rx_ep: *mut *mut fid_ep,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_scalable_ep(
+        domain: *mut fid_domain,
+        info: *mut fi_info,
+        sep: *mut *mut fid_ep,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_tx_context(
+        ep: *mut fid_ep,
+        index: ::std::os::raw::c_int,
+        attr: *mut fi_tx_attr,
+        tx_ep: *mut *mut fid_ep,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_rx_context(
+        ep: *mut fid_ep,
+        index: ::std::os::raw::c_int,
+        attr: *mut fi_rx_attr,
+        rx_ep: *mut *mut fid_ep,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_rx_addr(
+        fi_addr: fi_addr_t,
+        rx_index: ::std::os::raw::c_int,
+        rx_ctx_bits: ::std::os::raw::c_int,
+    ) -> fi_addr_t;
+}

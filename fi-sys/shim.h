@@ -195,4 +195,46 @@ int fi_shim_fetch_atomicvalid(struct fid_ep *ep, enum fi_datatype datatype,
 int fi_shim_compare_atomicvalid(struct fid_ep *ep, enum fi_datatype datatype,
                                 enum fi_op op, size_t *count);
 
+/* Epic 4 — counters / shared receive context / scalable endpoints. */
+
+/* Open a completion counter on a domain: fi_cntr_open()
+ * (domain->ops->cntr_open dispatch). */
+int fi_shim_cntr_open(struct fid_domain *domain, struct fi_cntr_attr *attr,
+                      struct fid_cntr **cntr, void *context);
+
+/* Counter value ops (all static-inline ops dispatches in 1.22, see
+ * fi_eq.h: read/readerr/add/set/wait go through cntr->ops). */
+uint64_t fi_shim_cntr_read(struct fid_cntr *cntr);
+uint64_t fi_shim_cntr_readerr(struct fid_cntr *cntr);
+int fi_shim_cntr_add(struct fid_cntr *cntr, uint64_t value);
+int fi_shim_cntr_set(struct fid_cntr *cntr, uint64_t value);
+int fi_shim_cntr_wait(struct fid_cntr *cntr, uint64_t threshold, int timeout);
+
+/* Open a shared receive context on a domain: fi_srx_context()
+ * (domain->ops->srx_ctx dispatch). attr MUST be non-NULL (the app-facing
+ * providers dereference it; verified 1.22.0: tcp's xnet_srx_context reads
+ * attr->caps, shm's smr_srx_context reads attr->op_flags — a NULL attr
+ * segfaults rather than returning -FI_EINVAL). */
+int fi_shim_srx_context(struct fid_domain *domain, struct fi_rx_attr *attr,
+                       struct fid_ep **rx_ep, void *context);
+
+/* Allocate a scalable endpoint on a domain: fi_scalable_ep()
+ * (domain->ops->scalable_ep dispatch). */
+int fi_shim_scalable_ep(struct fid_domain *domain, struct fi_info *info,
+                        struct fid_ep **sep, void *context);
+
+/* Retrieve transmit/receive context index idx of a scalable endpoint:
+ * fi_tx_context() / fi_rx_context() (ep->ops->tx_ctx / ->rx_ctx dispatch). */
+int fi_shim_tx_context(struct fid_ep *ep, int index, struct fi_tx_attr *attr,
+                       struct fid_ep **tx_ep, void *context);
+int fi_shim_rx_context(struct fid_ep *ep, int index, struct fi_rx_attr *attr,
+                       struct fid_ep **rx_ep, void *context);
+
+/* Receive-context addressing for scalable endpoints: fi_rx_addr(). Pure
+ * arithmetic (rx_index in the HIGH rx_ctx_bits of fi_addr_t); wrapped
+ * because it is a static inline in fi_domain.h. 1.22 headers have no
+ * fi_tx_addr counterpart — transmit contexts share the scalable
+ * endpoint's base address. */
+fi_addr_t fi_shim_rx_addr(fi_addr_t fi_addr, int rx_index, int rx_ctx_bits);
+
 #endif /* FI_SYS_SHIM_H */

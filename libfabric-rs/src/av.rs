@@ -83,7 +83,9 @@ impl AvAttr {
 
     /// Number of bits in `fi_addr_t` reserved for receiver context
     /// identifiers (`fi_av_attr.rx_ctx_bits`); 0 unless the endpoint
-    /// will be scaled with multiple receive contexts (later epic).
+    /// is a scalable endpoint whose receive contexts are addressed by
+    /// composing their index into the high bits (see
+    /// [`crate::sep::rx_addr`] — the Epic 4 surface).
     pub fn rx_ctx_bits(mut self, bits: u32) -> AvAttr {
         self.rx_ctx_bits = bits;
         self
