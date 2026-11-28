@@ -196,17 +196,28 @@ fn run_pe(role: u32) -> ! {
     }
 }
 
-/// The target buffer as bytes (the legs address it by byte offset;
-/// the u64 array keeps the i64/u64 cells aligned).
+/// A volatile byte-image snapshot of the target buffer (assertions
+/// compare against it; addressing in the legs goes through
+/// `target.as_ptr()`, not through this snapshot).
 fn target_bytes(target: &[u64; 8]) -> Vec<u8> {
     // The peer writes this memory through the provider's DMA — invisible
     // to Rust's abstract machine — so every read here is a read_volatile
     // FFI clobber (per the Mr CONTRACT in src/mr.rs), not an ordinary
-    // read of an immutable local.
-    (0..8)
-        .map(|i| unsafe { std::ptr::read_volatile(&target[i]) } as u64)
-        .flat_map(u64::to_le_bytes)
-        .collect()
+    // read of an immutable local. Reading the raw byte image (not a
+    // to_le_bytes rebuild) is correct on BOTH endiannesses.
+    let mut out = vec![0u8; 64];
+    for (i, slot) in out.iter_mut().enumerate() {
+        // SAFETY: `byte` stays within target's 64 readable bytes (i < 64).
+        let byte = unsafe { target.as_ptr().cast::<u8>().add(i) };
+        *slot = unsafe { std::ptr::read_volatile(byte) };
+    }
+    out
+}
+
+/// The u64 cell at `idx` of the target, read the same volatile way as
+/// `tb_i64` — peer-written memory, FFI-clobber reads only.
+fn tb_u64(target: &[u64; 8], idx: usize) -> u64 {
+    unsafe { std::ptr::read_volatile(&target[idx]) }
 }
 
 /// One PE. The whole object stack lives in this function as locals
@@ -672,15 +683,15 @@ fn check_leg(leg: u32, target: &[u64; 8]) {
         3 => assert_eq!(tb_i64(target, 2), 100, "atomic write leg"),
         4 => assert_eq!(tb_i64(target, 2), 105, "fetch add leg"),
         5 => assert_eq!(tb_i64(target, 2), 999, "cswap leg"),
-        6 => assert_eq!(target[3], 0xC0FFEE, "cswap u64 leg"),
+        6 => assert_eq!(tb_u64(target, 3), 0xC0FFEE, "cswap u64 leg"),
         7 => {
             // The mismatched cswap must not have swapped.
             assert_eq!(tb_i64(target, 2), 999, "failed cswap leaves the cell");
-            assert_eq!(target[3], 0xC0FFEE, "u64 cell untouched by the i64 cswap");
+            assert_eq!(tb_u64(target, 3), 0xC0FFEE, "u64 cell untouched by the i64 cswap");
         }
         8 => {
             // FI_ATOMIC_READ fetches without modifying.
-            assert_eq!(target[3], 0xC0FFEE, "atomic read leaves the cell");
+            assert_eq!(tb_u64(target, 3), 0xC0FFEE, "atomic read leaves the cell");
         }
         n => panic!("PE0 has no check for leg {n}"),
     }
