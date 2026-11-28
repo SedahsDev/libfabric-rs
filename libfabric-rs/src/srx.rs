@@ -35,13 +35,15 @@
 //! | `sockets` | `0` | `0` | **works**: multi-ep bind + tagged recv + completion in the receiving ep's CQ, exercised by unit + multi-process tests |
 //! | `tcp;ofi_rxm` | `-FI_ENOSYS` | — | rxm installs `fi_no_srx_context` (its own internal srx lives in the core provider, not the app surface) |
 //! | `tcp` | `0` | `-FI_EINVAL` | tcp RDM eps always create their *own* internal srx (xnet_rdm.c); the app srx is meant for `FI_EP_MSG` endpoints, which need the EQ/CM surface this crate has not wrapped |
-//! | `shm` | **crashes** | — | `smr_srx_context` serves only `FI_PEER` srx and dereferences the caller's `context` on that path; an application call (with or without an rx_attr) segfaults instead of returning `-FI_EINVAL` |
+//! | `shm` | `0` | `-FI_EINVAL` | `smr_srx_context` serves only `FI_PEER` srx: the `rx_attr` path (op_flags without `FI_PEER`) returns `-FI_EINVAL` — an error, not a fault. NULL `attr` DOES segfault (`attr->op_flags` dereference, probed: tcp and shm exit 139) — which is why [`Domain::srx_context`] forwards the info's non-NULL `rx_attr` and never NULL. |
 //!
-//! The `shm` cell is why [`Domain::srx_context`] must not be called on
-//! a shm domain at all: the crash happens inside libfabric before any
-//! error could be returned, and a Rust wrapper cannot guard it. The
-//! tests skip `shm` for srx with a printed diagnostic; the docs state
-//! the probe result rather than paper over it.
+//! The `shm` cell is an ERROR the wrapper surfaces, not a crash: a
+//! NULL `attr` segfaults (`attr->op_flags`, tcp and shm both, probed),
+//! so [`Domain::srx_context`] forwards the info's non-NULL `rx_attr`
+//! and must never pass NULL — with a real `rx_attr` shm returns
+//! `-FI_EINVAL`, which the test asserts (not skips). The first draft
+//! of this matrix claimed the rx_attr path itself crashed; the gate
+//! reviewer's re-probe of the same committed probe corrected it.
 
 use crate::av::FiAddr;
 use crate::domain::Domain;
@@ -221,13 +223,6 @@ mod tests {
         let mut ran_sockets_bind = false;
         for info in list.iter() {
             let prov = info.provider();
-            if prov == "shm" {
-                eprintln!(
-                    "srx: skipping shm — probed 1.22.0: fi_srx_context on the \
-                     application path segfaults (FI_PEER-only implementation)"
-                );
-                continue;
-            }
             if info.ep_type() != fi_sys::bindings::fi_ep_type::FI_EP_RDM {
                 eprintln!(
                     "srx: skipping {prov:?} record with a non-RDM ep type \
@@ -321,6 +316,19 @@ mod tests {
                     eprintln!(
                         "srx: tcp;ofi_rxm returns -FI_ENOSYS (probed; matches \
                          source: rxm installs fi_no_srx_context)"
+                    );
+                }
+                Err(e) if prov == "shm" => {
+                    legs += 1;
+                    assert_eq!(
+                        e.0,
+                        -(fi_sys::bindings::FI_EINVAL as i32),
+                        "probed shm matrix: fi_srx_context on the rx_attr \
+                         path must be -FI_EINVAL, not a fault"
+                    );
+                    eprintln!(
+                        "srx: shm returns -FI_EINVAL on the application \
+                         path (probed; smr serves only FI_PEER srx)"
                     );
                 }
                 Err(e) => {

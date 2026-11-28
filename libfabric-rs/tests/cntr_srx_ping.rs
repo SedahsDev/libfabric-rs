@@ -9,8 +9,8 @@
 //! provider via `FI_PROVIDER` — probed on 1.22.0/Beast, it is the one
 //! installed provider that accepts an application srx bound to RDM
 //! endpoints (`tcp;ofi_rxm`: `-FI_ENOSYS` at open; `tcp`: `-FI_EINVAL`
-//! at the ep bind; `shm`: the app path crashes; see `src/srx.rs` for
-//! the matrix and the probe that produced it). If the environment
+//! at the ep bind; `shm`: `-FI_EINVAL` on the rx_attr path; see
+//! `src/srx.rs` for the matrix and the probe that produced it). If the environment
 //! enumerates no `sockets` record the parent prints a loud diagnostic
 //! and skips — a skip is never silent.
 //!
@@ -110,7 +110,7 @@ fn run_parent() {
             "cntr_srx_ping: SKIP — no 'sockets' provider enumerated in \
              this environment; the srx multi-ep leg is probed to work \
              only there (tcp;ofi_rxm/-FI_ENOSYS, tcp/-FI_EINVAL at bind, \
-             shm/crashes). Everything else in this test run is unaffected."
+             shm/-FI_EINVAL on the rx_attr path). Everything else in this test run is unaffected."
         );
         return;
     }
@@ -335,19 +335,26 @@ fn ponger() -> Result<(), Fail> {
     let fabric = Fabric::new(&info)?;
     let domain = Domain::new(&fabric, &info)?;
     // One AV for both endpoints — mandatory when an srx is shared
-    // between them (fi_endpoint(3)); one shared TX/RX CQ pair.
+    // between them (fi_endpoint(3)). Each endpoint gets its OWN
+    // TX/RX CQ pair and its OWN TX/RX counter pair: a shared RX CQ
+    // or counter would prove "N completions somewhere", not WHICH
+    // endpoint received — the multi-ep dispatch contract is only
+    // OBSERVED by per-endpoint counters (fi_cq_tagged_entry has no
+    // endpoint id).
     let av = Av::new(&domain, &AvAttr::new())?;
-    let tx = Cq::new(&domain, &CqAttr::new(CqFormat::Tagged))?;
-    let rx = Cq::new(&domain, &CqAttr::new(CqFormat::Tagged))?;
-    // ONE TX counter and ONE RX counter for BOTH endpoints: the
-    // credit-style sharing fi_cntr(3) describes.
-    let tx_cntr = domain.cntr_open(&CntrAttr::new())?;
-    let rx_cntr = domain.cntr_open(&CntrAttr::new())?;
+    let tx_a = Cq::new(&domain, &CqAttr::new(CqFormat::Tagged))?;
+    let rx_a = Cq::new(&domain, &CqAttr::new(CqFormat::Tagged))?;
+    let tx_b = Cq::new(&domain, &CqAttr::new(CqFormat::Tagged))?;
+    let rx_b = Cq::new(&domain, &CqAttr::new(CqFormat::Tagged))?;
+    let tx_cntr_a = domain.cntr_open(&CntrAttr::new())?;
+    let rx_cntr_a = domain.cntr_open(&CntrAttr::new())?;
+    let tx_cntr_b = domain.cntr_open(&CntrAttr::new())?;
+    let rx_cntr_b = domain.cntr_open(&CntrAttr::new())?;
     let srx = domain.srx_context(&info)?;
 
-    let ep_a = domain.endpoint_cntr_srx(&info, &av, &tx, &rx, &tx_cntr, &rx_cntr, &srx)?;
-    let ep_b = domain.endpoint_cntr_srx(&info, &av, &tx, &rx, &tx_cntr, &rx_cntr, &srx)?;
-    raw_stderr("PE0: two endpoints share one srx + one TX/RX counter pair\n");
+    let ep_a = domain.endpoint_cntr_srx(&info, &av, &tx_a, &rx_a, &tx_cntr_a, &rx_cntr_a, &srx)?;
+    let ep_b = domain.endpoint_cntr_srx(&info, &av, &tx_b, &rx_b, &tx_cntr_b, &rx_cntr_b, &srx)?;
+    raw_stderr("PE0: two endpoints share one srx; per-ep CQ/counter pairs\n");
 
     let name_a = ep_a.getname()?;
     let name_b = ep_b.getname()?;
@@ -361,7 +368,9 @@ fn ponger() -> Result<(), Fail> {
     // N receives posted on the SHARED queue: a message to EITHER
     // endpoint can consume ANY of these buffers (first tag match
     // wins), and completions land in the receiving endpoint's RX CQ —
-    // the dispatch contract documented in src/srx.rs.
+    // the dispatch contract documented in src/srx.rs. The retry
+    // counter is a progress driver only (any counter read advances
+    // the domain); it does not affect where completions land.
     let mut recv_bufs = vec![vec![0u8; 32]; N];
     let mut recv_ctx: Vec<u64> = vec![0; N];
     for (i, buf) in recv_bufs.iter_mut().enumerate() {
@@ -372,30 +381,45 @@ fn ponger() -> Result<(), Fail> {
             post_retry_cntr(
                 &format!("PE0 srx trecv(ping {i})"),
                 || srx.trecv(buf, FI_ADDR_UNSPEC, TAG_BASE + i as u64, 0, ctx),
-                &rx_cntr,
+                &rx_cntr_a,
             )?
         };
     }
     raw_stderr("PE0: all srx recvs posted\n");
 
-    // ONE RX counter counts receives on BOTH endpoints.
+    // PER-ENDPOINT RX counters: PE1 alternates pings (even i -> ep_a,
+    // odd -> ep_b), so each endpoint's own counter must reach N/2 —
+    // this OBSERVES the dispatch, not just the total.
     poll_cntr(
-        &rx_cntr,
-        N as u64,
-        "PE0 shared RX counter (N pings on two eps)",
+        &rx_cntr_a,
+        (N / 2) as u64,
+        "PE0 ep_a RX counter (N/2 pings)",
     )?;
-    assert_eq!(rx_cntr.readerr(), 0, "PE0 RX counter must have 0 errors");
-    raw_stderr("PE0: shared RX counter reached N across both endpoints\n");
+    poll_cntr(
+        &rx_cntr_b,
+        (N / 2) as u64,
+        "PE0 ep_b RX counter (N/2 pings)",
+    )?;
+    assert_eq!(
+        rx_cntr_a.readerr(),
+        0,
+        "PE0 ep_a RX counter must have 0 errors"
+    );
+    assert_eq!(
+        rx_cntr_b.readerr(),
+        0,
+        "PE0 ep_b RX counter must have 0 errors"
+    );
+    raw_stderr("PE0: per-endpoint RX counters both reached N/2\n");
 
-    // Verify the payloads from whichever endpoint received them (the
-    // shared CQ aggregates both endpoints' completions, and in-flight
-    // messages complete in any order — assert the TAG SET, not the
-    // sequence).
-    let mut seen: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
-    for _ in 0..N {
-        let entry = poll_read(&rx, "PE0 ping completion")?;
-        // The completion's buf names the buffer the provider picked
-        // from the shared queue; read the data through it.
+    // Verify the payloads AND which endpoint received which ping:
+    // drain each endpoint's OWN RX CQ (N/2 each) and assert the tag
+    // sets match PE1's alternation (even i in rx_a, odd i in rx_b) —
+    // the observed dispatch, not the intended one.
+    let mut seen_a: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
+    let mut seen_b: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
+    for _ in 0..N / 2 {
+        let entry = poll_read(&rx_a, "PE0 ep_a ping completion")?;
         let bytes =
             unsafe { std::slice::from_raw_parts(entry.buf as *const u8, entry.len) }.to_vec();
         let tag = entry.tag;
@@ -404,50 +428,98 @@ fn ponger() -> Result<(), Fail> {
             "ping tag {tag:#x} outside the exchange's tag range"
         );
         assert!(
-            seen.insert(tag, bytes).is_none(),
-            "duplicate ping tag {tag:#x}"
+            seen_a.insert(tag, bytes).is_none(),
+            "duplicate ping tag {tag:#x} in rx_a"
+        );
+    }
+    for _ in 0..N / 2 {
+        let entry = poll_read(&rx_b, "PE0 ep_b ping completion")?;
+        let bytes =
+            unsafe { std::slice::from_raw_parts(entry.buf as *const u8, entry.len) }.to_vec();
+        let tag = entry.tag;
+        assert!(
+            tag >= TAG_BASE && tag < TAG_BASE + N as u64,
+            "ping tag {tag:#x} outside the exchange's tag range"
+        );
+        assert!(
+            seen_b.insert(tag, bytes).is_none(),
+            "duplicate ping tag {tag:#x} in rx_b"
         );
     }
     for i in 0..N {
         let want = format!("PING {i}");
+        let tag = TAG_BASE + i as u64;
+        let which = if i % 2 == 0 { &seen_a } else { &seen_b };
+        let want_cq = if i % 2 == 0 { "rx_a" } else { "rx_b" };
         assert_eq!(
-            seen[&(TAG_BASE + i as u64)],
+            which[&tag],
             want.as_bytes(),
-            "ping {i} payload via srx"
+            "ping {i} payload via srx (in {want_cq})"
         );
     }
+    // The observed tags are exactly the alternation: even in a, odd in b.
+    assert!(
+        seen_a.keys().all(|t| (t - TAG_BASE) % 2 == 0),
+        "rx_a observed an odd-index ping: dispatch is not the probed alternation"
+    );
+    assert!(
+        seen_b.keys().all(|t| (t - TAG_BASE) % 2 == 1),
+        "rx_b observed an even-index ping: dispatch is not the probed alternation"
+    );
 
-    // Replies from alternating endpoints; ONE TX counter for both.
+    // Replies from alternating endpoints; each endpoint's OWN TX
+    // counter must reach N/2 — the sends are OBSERVED per endpoint,
+    // not just intended.
     let mut send_bufs = vec![vec![0u8; 32]; N];
     let mut send_ctx: Vec<u64> = vec![0; N];
     for i in 0..N {
         let payload = format!("REPLY {i}");
         send_bufs[i][..payload.len()].copy_from_slice(payload.as_bytes());
-        let ep = if i % 2 == 0 { &ep_a } else { &ep_b };
+        let (ep, cntr) = if i % 2 == 0 {
+            (&ep_a, &tx_cntr_a)
+        } else {
+            (&ep_b, &tx_cntr_b)
+        };
         let sb: &mut [u8] = &mut send_bufs[i][..payload.len()];
         let ctx = &mut send_ctx[i] as *mut u64 as *mut c_void;
         // SAFETY: send_bufs/send_ctx are this function's locals and
-        // stay valid until the shared TX counter confirms completion
-        // (the tsend contract).
+        // stay valid until the per-endpoint TX counter confirms
+        // completion (the tsend contract).
         unsafe {
             post_retry_cntr(
                 &format!("PE0 tsend(reply {i})"),
                 || ep.tsend(sb, dest, RTAG_BASE + i as u64, ctx),
-                &tx_cntr,
+                cntr,
             )?
         };
     }
     poll_cntr(
-        &tx_cntr,
-        N as u64,
-        "PE0 shared TX counter (N replies from two eps)",
+        &tx_cntr_a,
+        (N / 2) as u64,
+        "PE0 ep_a TX counter (N/2 replies)",
     )?;
-    assert_eq!(tx_cntr.readerr(), 0, "PE0 TX counter must have 0 errors");
-    raw_stderr("PE0: shared TX counter reached N across both endpoints\n");
+    poll_cntr(
+        &tx_cntr_b,
+        (N / 2) as u64,
+        "PE0 ep_b TX counter (N/2 replies)",
+    )?;
+    assert_eq!(
+        tx_cntr_a.readerr(),
+        0,
+        "PE0 ep_a TX counter must have 0 errors"
+    );
+    assert_eq!(
+        tx_cntr_b.readerr(),
+        0,
+        "PE0 ep_b TX counter must have 0 errors"
+    );
+    raw_stderr("PE0: per-endpoint TX counters both reached N/2\n");
 
     drop((ep_a, ep_b));
     drop(srx);
-    drop((tx, rx, tx_cntr, rx_cntr));
+    drop((
+        tx_a, rx_a, tx_b, rx_b, tx_cntr_a, rx_cntr_a, tx_cntr_b, rx_cntr_b,
+    ));
     drop(av);
     drop(domain);
     drop(fabric);

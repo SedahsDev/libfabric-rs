@@ -268,11 +268,26 @@ impl<'d> Domain<'d> {
         // fi_ep_bind(3) completion-route bits each Bind carries;
         // fi_enable takes no arguments. All calls only touch
         // libfabric state through valid handles.
+        // The bind/enable sequence must run inside a value-carrying
+        // block (NOT `?`): a `?` here returns from `ep_bring_up`
+        // directly and skips the failure-path close below — the fid
+        // leaks on every bind failure. Keep the Result in `bring_up`
+        // so the `if let Err` arm sees it.
         let bring_up = unsafe {
+            let mut result = Ok(());
             for step in binds {
-                check(fi_sys::bindings::fi_shim_ep_bind(fid, step.fid, step.flags))?;
+                match check(fi_sys::bindings::fi_shim_ep_bind(fid, step.fid, step.flags)) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
             }
-            check(fi_sys::bindings::fi_shim_enable(fid))
+            if result.is_ok() {
+                result = check(fi_sys::bindings::fi_shim_enable(fid));
+            }
+            result
         };
         if let Err(e) = bring_up {
             // SAFETY: `fid` is the live, owned endpoint handle; the
