@@ -356,12 +356,23 @@ impl<'d, 'av> ScalableEp<'d, 'av> {
 /// lands in the wrong bit positions). `rx_index` must fit in
 /// `rx_ctx_bits` bits.
 pub fn rx_addr(fi_addr: FiAddr, rx_index: u32, rx_ctx_bits: u32) -> FiAddr {
+    // The inline computes `rx_index << (64 - rx_ctx_bits)`, so
+    // rx_ctx_bits == 0 is a shift by 64 — UB on uint64_t even for
+    // index 0, and bits > 63 is the same out-of-range class. The
+    // default AvAttr is 0 bits, so the documented "casual" call IS
+    // the UB call; refuse it here rather than forward it.
     assert!(
-        rx_ctx_bits == 0 || (rx_index >> rx_ctx_bits) == 0,
+        (1..=63).contains(&rx_ctx_bits),
+        "rx_ctx_bits must be in 1..=63 (got {rx_ctx_bits}): 0 is a shift-by-64 \
+         in fi_rx_addr's inline (UB), and the AV the SEP was opened with must \
+         set nonzero rx_ctx_bits"
+    );
+    assert!(
+        (rx_index as u64) < (1u64 << rx_ctx_bits),
         "rx_index {rx_index} does not fit in {rx_ctx_bits} rx_ctx_bits"
     );
-    // SAFETY: pure address arithmetic on values the caller provided
-    // (the assert above is the only domain rule); no handles touched.
+    // SAFETY: pure address arithmetic on values the asserts above
+    // proved in-range (shift 1..=63 on a fitting index); no handles.
     unsafe { fi_sys::bindings::fi_shim_rx_addr(fi_addr, rx_index as i32, rx_ctx_bits as i32) }
 }
 

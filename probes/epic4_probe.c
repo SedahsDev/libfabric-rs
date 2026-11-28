@@ -9,7 +9,7 @@
  *
  *   gcc -w probes/epic4_probe.c -I$FI_PREFIX/include \
  *       -L$FI_PREFIX/lib -lfabric -o /tmp/epic4_probe
- *   FI_PROVIDER=tcp;ofi_rxm LD_LIBRARY_PATH=$FI_PREFIX/lib /tmp/epic4_probe
+ *   FI_PROVIDER='tcp;ofi_rxm' LD_LIBRARY_PATH=$FI_PREFIX/lib /tmp/epic4_probe
  *
  * Modes (PROBE_SRX_MODE / PROBE_SEP_MODE env):
  *   default            — getinfo matrix print, cntr open/add/set/read/

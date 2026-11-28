@@ -441,14 +441,19 @@
   for). Multi-process (`tests/cntr_srx_ping.rs`, forced
   `FI_PROVIDER=sockets`, the only probed working srx; loud skip if
   absent): 2 PEs, N=8 messages. PE1: one endpoint via
-  `endpoint_cntr`, sends to PE0's TWO endpoints, TX counter
-  reaching N is the only send-completion signal, RX counter
-  reaching N the only receive signal. PE0: TWO endpoints sharing
-  ONE srx + ONE TX counter + ONE RX counter (`endpoint_cntr_srx`),
-  N receives posted on the shared queue, the shared RX counter
-  reaching N proves receives landed across both endpoints, replies
-  go back from alternating endpoints and the shared TX counter
-  reaches N. Progress is counter-driven ONLY (poll_cntr =
+  `endpoint_cntr`, sends to PE0's TWO endpoints (alternating),
+  TX counter reaching N is the only send-completion signal, RX
+  counter reaching N the only receive signal. PE0: TWO endpoints
+  sharing ONE srx (`endpoint_cntr_srx`) but with PER-ENDPOINT
+  TX/RX CQ pairs and TX/RX counter pairs — fi_cq_tagged_entry has
+  no endpoint id, so a shared CQ or counter would prove only "N
+  completions somewhere"; the per-endpoint counters reaching N/2
+  each, and the per-endpoint CQ drains observing even-index pings
+  in rx_a and odd-index in rx_b, PROVE the multi-ep RX dispatch
+  (the first draft shared one CQ/counter pair and over-claimed;
+  the gate review corrected the test to observe per endpoint).
+  Replies alternate endpoints and each per-endpoint TX counter
+  reaches N/2. Progress is counter-driven ONLY (poll_cntr =
   `fi_cntr_read` + 1ms `fi_cntr_wait`); CQs are drained after the
   counters fired, purely to verify payloads (the tag SET, not the
   order — in-flight messages complete in any order). readerr==0
@@ -465,10 +470,14 @@ re-probe every cell)
   lives in the core provider). The initial epic assumption "shared
   Rx contexts ARE supported by rxm" was WRONG for the 1.22.0
   application surface and is corrected here.
-- `shm`'s `smr_srx_context` is FI_PEER-only and dereferences the
-  caller's `context` on that path: an application call segfaults
-  (probed with both the info's rx_attr and NULL). Not catchable in
-  a wrapper; documented loudly, tests skip shm for srx.
+- `shm`'s `smr_srx_context` serves only `FI_PEER` srx: with the
+  info's `rx_attr` (no `FI_PEER` in op_flags) it returns `-FI_EINVAL`
+  — an error, not a fault, and the tests ASSERT it (the first draft
+  of this entry claimed the rx_attr path segfaults and skipped shm;
+  the gate reviewer's re-probe of the same committed probe corrected
+  it). NULL `attr` DOES segfault on shm and tcp (`attr->op_flags`
+  dereference, probed: exit 139), which is why `Domain::srx_context`
+  forwards the info's non-NULL `rx_attr` and never NULL.
 - `tcp`'s RDM endpoints are always internally srx-backed; binding an
   app srx to one is `-FI_EINVAL` (probed). The tcp app srx is for
   MSG endpoints, which need EQ/CM — out of scope until that epic.
