@@ -31,13 +31,26 @@ impl FabricInfo {
     /// matches; treat an `Ok` list as non-empty.
     pub fn get() -> Result<FabricInfo, Error> {
         let mut head: *mut fi_sys::bindings::fi_info = std::ptr::null_mut();
-        // SAFETY: `version` is the API this crate was compiled against
-        // (1.22, guarded by fi-sys's build script); `head` is a valid
-        // out-pointer; node/service/hints are NULL, which fi_getinfo
-        // documents as "match anything". On failure head stays NULL.
+        // SAFETY: `version` is the API this crate was COMPILED AGAINST —
+        // hardcoded from the bindings' own version macros, per fi_setup(7):
+        // the application must pass the version it was written for, because
+        // this argument selects the struct FORMAT of every returned fi_info
+        // (fi_getinfo(3)). `fi_version()` would instead report the loaded
+        // .so's runtime version — paired with the documented rpath caveat,
+        // a different libfabric.so.1 could negotiate a struct layout these
+        // 1.22 bindings do not describe. `head` is a valid out-pointer;
+        // node/service/hints are NULL, which fi_getinfo documents as
+        // "match anything". On failure head stays NULL.
+        let compiled_against = {
+            let major = fi_sys::bindings::FI_MAJOR_VERSION;
+            let minor = fi_sys::bindings::FI_MINOR_VERSION;
+            debug_assert_eq!(major, 1);
+            debug_assert_eq!(minor, 22);
+            (major << 16) | minor
+        };
         let rc = unsafe {
             fi_sys::bindings::fi_getinfo(
-                fi_sys::bindings::fi_version(),
+                compiled_against,
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
