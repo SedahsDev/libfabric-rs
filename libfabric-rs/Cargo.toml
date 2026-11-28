@@ -1,0 +1,18 @@
+[package]
+name = "libfabric-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Rust bindings for libfabric (Open Fabrics Interfaces) — safe-as-possible surface over fi-sys"
+license.workspace = true
+readme = "../README.md"
+keywords = ["libfabric", "ofi", "hpc", "rdma", "networking"]
+categories = ["api-bindings", "network-programming", "concurrency"]
+repository.workspace = true
+
+[dependencies]
+fi-sys = { path = "../fi-sys" }
+libc = { workspace = true }
+
+[dev-dependencies]
+static_assertions = { workspace = true }
