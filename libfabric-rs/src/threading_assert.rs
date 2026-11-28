@@ -29,13 +29,26 @@ mod asserts {
     assert_not_impl_any!(crate::av::Av<'static>: Send, Sync);
     assert_not_impl_any!(crate::cq::Cq<'static>: Send, Sync);
     assert_not_impl_any!(
-        crate::ep::Ep<'static, 'static, 'static, 'static>: Send,
+        crate::ep::Ep<'static, 'static, 'static, 'static, 'static, 'static>: Send,
         Sync
     );
     // Epic 3 surface: an MR is an object handle in the same domain —
     // its registration and the provider's key maps are not promises a
     // wrapper can make thread-safe.
     assert_not_impl_any!(crate::mr::Mr<'static>: Send, Sync);
+    // Epic 4 surface: Cntr/Srx/ScalableEp handles are bound by the
+    // same discipline. The subtle ones: an Srx is *shared* across
+    // endpoints (its whole point) — that is endpoint-sharing, not
+    // thread-sharing, and a Cntr is exactly the credit-tracking
+    // surface a multi-threaded app would want — the promise still
+    // belongs to the application's FI_THREAD_* contract, not to a
+    // raw wrapper (compile_fail doctests in src/lib.rs pin the
+    // negative for Cntr, Srx and ScalableEp too).
+    assert_not_impl_any!(crate::cntr::Cntr<'static>: Send, Sync);
+    assert_not_impl_any!(crate::srx::Srx<'static>: Send, Sync);
+    assert_not_impl_any!(crate::sep::ScalableEp<'static, 'static>: Send, Sync);
+    assert_not_impl_any!(crate::sep::SepTx<'static, 'static, 'static, 'static>: Send, Sync);
+    assert_not_impl_any!(crate::sep::SepRx<'static, 'static, 'static, 'static>: Send, Sync);
 
     // POD values copied out of libfabric carry no handle, but they do
     // carry raw pointers (op_context, buf, err_data), so the type

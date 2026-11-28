@@ -4,10 +4,12 @@
 //! messaging operations (`fi_tsend`/`fi_trecv`/`fi_tinject`).
 
 use crate::av::{Av, FiAddr};
+use crate::cntr::Cntr;
 use crate::cq::Cq;
 use crate::domain::Domain;
 use crate::error::{check, Error};
 use crate::info::Info;
+use crate::srx::Srx;
 use std::marker::PhantomData;
 
 /// An active endpoint (`fi_endpoint`): the object that transmits and
@@ -21,22 +23,36 @@ use std::marker::PhantomData;
 /// `Ep` through safe code, so no data operation can be posted to a
 /// half-built endpoint.
 ///
-/// SAFETY: this type KEEPS sole ownership of the `fid_ep` returned by
-/// `fi_endpoint` — closed exactly once, in `Drop`, via `fi_close` — and
-/// borrows of the [`Domain`], [`Av`] and both [`Cq`]s it was built
-/// from, so the close order (endpoint **before** every bound resource)
-/// is borrow-checked, not hoped for: an `Ep` cannot outlive the AV or
-/// CQs it dispatches through. The CONTRACT it demands for the unsafe
+/// Two optional resources ride the same bind-before-enable lifecycle
+/// through dedicated constructors: completion counters
+/// ([`Domain::endpoint_cntr`], TX with `FI_SEND` + RX with
+/// `FI_RECV`), a shared receive context
+/// ([`Domain::endpoint_srx`], flags 0), or both
+/// ([`Domain::endpoint_cntr_srx`]). Their borrows are lifetime
+/// parameters `'c`/`'sr` of this type, so the close order (endpoint
+/// before counters/srx, like before every bound resource) is
+/// borrow-checked, not hoped for.
+///
+/// SAFETY: this type KEEPS sole ownership of the `fid_ep` returned
+/// by `fi_endpoint` — closed exactly once, in `Drop`, via `fi_close` —
+/// and borrows of the [`Domain`], [`Av`], both [`Cq`]s and the
+/// optional [`Cntr`]s/[`Srx`] it was built from, so the close order
+/// (endpoint **before** every bound resource) is borrow-checked, not
+/// hoped for: an `Ep` cannot outlive the AV, CQs, counters or srx it
+/// dispatches through. The CONTRACT it demands for the unsafe
 /// tagged operations is per-operation and stated on each. Pinned
 /// `!Send + !Sync` (charter discipline, `src/threading_assert.rs`): the
 /// domain's FI_THREAD_* model is unknown to this wrapper, so safe code
 /// may not move or share an `Ep` across threads.
-pub struct Ep<'d, 'av, 'tx, 'rx> {
+pub struct Ep<'d, 'av, 'tx, 'rx, 'c, 'sr> {
     fid: *mut fi_sys::bindings::fid_ep,
     _domain: PhantomData<&'d Domain<'d>>,
     _av: PhantomData<&'av Av<'d>>,
     _tx_cq: PhantomData<&'tx Cq<'d>>,
     _rx_cq: PhantomData<&'rx Cq<'d>>,
+    _tx_cntr: PhantomData<&'c Cntr<'d>>,
+    _rx_cntr: PhantomData<&'c Cntr<'d>>,
+    _srx: PhantomData<&'sr Srx<'d>>,
 }
 
 impl<'d> Domain<'d> {
@@ -56,7 +72,175 @@ impl<'d> Domain<'d> {
         av: &'av Av<'d>,
         tx: &'tx Cq<'d>,
         rx: &'rx Cq<'d>,
-    ) -> Result<Ep<'d, 'av, 'tx, 'rx>, Error> {
+    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'd, 'd>, Error> {
+        let fid = self.ep_create(info)?;
+        // SAFETY: `fid` is the live owned endpoint handle; the bound
+        // fids are live (borrowed for the endpoint's whole lifetime);
+        // flags are the fi_ep_bind(3) completion-route bits; fi_enable
+        // takes no arguments. All calls only touch libfabric state
+        // through valid handles. On failure bring_up closes the ep.
+        self.ep_bring_up(
+            fid,
+            &[BindStep::av(av), BindStep::cq_tx(tx), BindStep::cq_rx(rx)],
+        )?;
+        Ok(Ep {
+            fid,
+            _domain: PhantomData,
+            _av: PhantomData,
+            _tx_cq: PhantomData,
+            _rx_cq: PhantomData,
+            _tx_cntr: PhantomData,
+            _rx_cntr: PhantomData,
+            _srx: PhantomData,
+        })
+    }
+
+    /// Like [`Domain::endpoint`], additionally binding `tx_cntr`
+    /// with `FI_SEND` and `rx_cntr` with `FI_RECV` before
+    /// `fi_enable`: every successful transmit on this endpoint
+    /// increments `tx_cntr`, every successful receive `rx_cntr`
+    /// (fi_endpoint(3), the counter bind flags).
+    ///
+    /// The same counter may be bound to several endpoints (the
+    /// credit/responder pattern); each endpoint may bind only one
+    /// counter per operation type. A shared RX counter counting
+    /// receives on BOTH of two srx-bound endpoints is probed in the
+    /// committed C probe (`probes/epic4_probe.c`, default srx path —
+    /// reads 1 after the ping-side completion, 2 after the pong-side;
+    /// SOCKET ONLY, the other providers do not reach that path);
+    /// the Rust multi-process test uses per-endpoint counter pairs
+    /// (to observe dispatch) and is not the witness for the sharing.
+    pub fn endpoint_cntr<'av, 'tx, 'rx, 'c>(
+        &'d self,
+        info: &Info<'_>,
+        av: &'av Av<'d>,
+        tx: &'tx Cq<'d>,
+        rx: &'rx Cq<'d>,
+        tx_cntr: &'c Cntr<'d>,
+        rx_cntr: &'c Cntr<'d>,
+    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'd>, Error> {
+        let fid = self.ep_create(info)?;
+        // SAFETY: as endpoint(), plus two live counter handles bound
+        // with the FI_SEND/FI_RECV completion-route bits.
+        self.ep_bring_up(
+            fid,
+            &[
+                BindStep::av(av),
+                BindStep::cq_tx(tx),
+                BindStep::cq_rx(rx),
+                BindStep::cntr_tx(tx_cntr),
+                BindStep::cntr_rx(rx_cntr),
+            ],
+        )?;
+        Ok(Ep {
+            fid,
+            _domain: PhantomData,
+            _av: PhantomData,
+            _tx_cq: PhantomData,
+            _rx_cq: PhantomData,
+            _tx_cntr: PhantomData,
+            _rx_cntr: PhantomData,
+            _srx: PhantomData,
+        })
+    }
+
+    /// Like [`Domain::endpoint`], additionally binding the shared
+    /// receive context `srx` (flags 0) before `fi_enable`: this
+    /// endpoint receives through the shared queue — receives are
+    /// posted on the [`Srx`], and a posted buffer may be consumed by
+    /// a message arriving on **any** endpoint bound to the same srx
+    /// (the multi-endpoint dispatch contract, see [`crate::srx`]).
+    ///
+    /// Probed on 1.22.0: works on `sockets`; `tcp` refuses the bind
+    /// with `-FI_EINVAL` (its RDM endpoints are internally
+    /// srx-backed); `tcp;ofi_rxm` fails at `fi_srx_context` with
+    /// `-FI_ENOSYS` already.
+    pub fn endpoint_srx<'av, 'tx, 'rx, 'sr>(
+        &'d self,
+        info: &Info<'_>,
+        av: &'av Av<'d>,
+        tx: &'tx Cq<'d>,
+        rx: &'rx Cq<'d>,
+        srx: &'sr Srx<'d>,
+    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'd, 'sr>, Error> {
+        let fid = self.ep_create(info)?;
+        // SAFETY: as endpoint(), plus the live srx handle bound with
+        // flags 0 (the only bind the shared-context model defines).
+        self.ep_bring_up(
+            fid,
+            &[
+                BindStep::av(av),
+                BindStep::cq_tx(tx),
+                BindStep::cq_rx(rx),
+                BindStep::srx(srx),
+            ],
+        )?;
+        Ok(Ep {
+            fid,
+            _domain: PhantomData,
+            _av: PhantomData,
+            _tx_cq: PhantomData,
+            _rx_cq: PhantomData,
+            _tx_cntr: PhantomData,
+            _rx_cntr: PhantomData,
+            _srx: PhantomData,
+        })
+    }
+
+    /// The full optional-resource lifecycle: counters AND shared
+    /// receive context on one endpoint — [`Domain::endpoint_cntr`] and
+    /// [`Domain::endpoint_srx`] combined, for the receive pattern that
+    /// counts through shared queues (the multi-process test's PE0:
+    /// two srx-bound endpoints, each with its own counter pair).
+    /// Two srx-bound endpoints sharing ONE RX counter is the
+    /// committed C probe's default srx path (`probes/epic4_probe.c`),
+    /// not `tests/cntr_srx_ping.rs`.
+    ///
+    /// Eight parameters, each one a bound resource (or the hint that
+    /// builds the endpoint) with its own borrow — this is
+    /// `fi_endpoint` + the `fi_ep_bind` list, stated explicitly rather
+    /// than hidden behind an options struct that would obscure which
+    /// binds happen before `fi_enable`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn endpoint_cntr_srx<'av, 'tx, 'rx, 'c, 'sr>(
+        &'d self,
+        info: &Info<'_>,
+        av: &'av Av<'d>,
+        tx: &'tx Cq<'d>,
+        rx: &'rx Cq<'d>,
+        tx_cntr: &'c Cntr<'d>,
+        rx_cntr: &'c Cntr<'d>,
+        srx: &'sr Srx<'d>,
+    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'sr>, Error> {
+        let fid = self.ep_create(info)?;
+        // SAFETY: as endpoint_cntr(), plus the live srx handle bound
+        // with flags 0.
+        self.ep_bring_up(
+            fid,
+            &[
+                BindStep::av(av),
+                BindStep::cq_tx(tx),
+                BindStep::cq_rx(rx),
+                BindStep::cntr_tx(tx_cntr),
+                BindStep::cntr_rx(rx_cntr),
+                BindStep::srx(srx),
+            ],
+        )?;
+        Ok(Ep {
+            fid,
+            _domain: PhantomData,
+            _av: PhantomData,
+            _tx_cq: PhantomData,
+            _rx_cq: PhantomData,
+            _tx_cntr: PhantomData,
+            _rx_cntr: PhantomData,
+            _srx: PhantomData,
+        })
+    }
+
+    /// `fi_endpoint(info)` and the no-handle-leaks contract shared by
+    /// every public constructor.
+    fn ep_create(&self, info: &Info<'_>) -> Result<*mut fi_sys::bindings::fid_ep, Error> {
         let mut fid: *mut fi_sys::bindings::fid_ep = std::ptr::null_mut();
         // SAFETY: `self.fid` is a live domain handle (borrowed for
         // 'd); `info` points into a live fi_info the call only reads;
@@ -72,52 +256,122 @@ impl<'d> Domain<'d> {
         };
         check(rc)?;
         assert!(!fid.is_null(), "fi_endpoint returned 0 but a NULL ep");
+        Ok(fid)
+    }
 
-        // From here on the endpoint exists and must be closed on
-        // failure: run the bind/enable sequence through a closure so
-        // the error path is written exactly once.
+    /// The bind → enable tail shared by every public constructor:
+    /// bind each resource with its fi_ep_bind(3) flags, then
+    /// `fi_enable`. On any step's failure the partially-built endpoint
+    /// is closed and the error returned — no handle leaks.
+    fn ep_bring_up(
+        &self,
+        fid: *mut fi_sys::bindings::fid_ep,
+        binds: &[BindStep],
+    ) -> Result<(), Error> {
         // SAFETY: `fid` is the live endpoint handle just created; the
         // bound fids are live (borrowed for the endpoint's whole
-        // lifetime below); flags are the fi_ep_bind(3) completion-route
-        // bits; fi_enable takes no arguments. All calls only touch
+        // lifetime in the callers' signatures); flags are the
+        // fi_ep_bind(3) completion-route bits each Bind carries;
+        // fi_enable takes no arguments. All calls only touch
         // libfabric state through valid handles.
-        let bring_up = || unsafe {
-            check(fi_sys::bindings::fi_shim_ep_bind(fid, av.as_fid(), 0))?;
-            check(fi_sys::bindings::fi_shim_ep_bind(
-                fid,
-                tx.as_fid(),
-                fi_sys::bindings::FI_TRANSMIT as u64,
-            ))?;
-            check(fi_sys::bindings::fi_shim_ep_bind(
-                fid,
-                rx.as_fid(),
-                fi_sys::bindings::FI_RECV as u64,
-            ))?;
-            check(fi_sys::bindings::fi_shim_enable(fid))
+        // The bind/enable sequence must run inside a value-carrying
+        // block (NOT `?`): a `?` here returns from `ep_bring_up`
+        // directly and skips the failure-path close below — the fid
+        // leaks on every bind failure. Keep the Result in `bring_up`
+        // so the `if let Err` arm sees it.
+        let bring_up = unsafe {
+            let mut result = Ok(());
+            for step in binds {
+                match check(fi_sys::bindings::fi_shim_ep_bind(fid, step.fid, step.flags)) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            if result.is_ok() {
+                result = check(fi_sys::bindings::fi_shim_enable(fid));
+            }
+            result
         };
-        if let Err(e) = bring_up() {
+        if let Err(e) = bring_up {
             // SAFETY: `fid` is the live, owned endpoint handle; the
-            // bind sequence failed, so closing it here is the
+            // bind/enable sequence failed, so closing it here is the
             // no-leak path. It has not been closed before (sole
-            // ownership, created above) and the failure return drops
-            // the only reference to it.
+            // ownership, created in ep_create) and the failure return
+            // drops the only reference to it.
             unsafe {
                 fi_sys::bindings::fi_shim_close(fid as *mut fi_sys::bindings::fid);
             }
             return Err(e);
         }
-
-        Ok(Ep {
-            fid,
-            _domain: PhantomData,
-            _av: PhantomData,
-            _tx_cq: PhantomData,
-            _rx_cq: PhantomData,
-        })
+        Ok(())
     }
 }
 
-impl Ep<'_, '_, '_, '_> {
+/// One bind step of an endpoint bring-up: the resource handle and its
+/// `fi_ep_bind` flags. Private to the constructor machinery; the
+/// borrow that keeps each resource alive is held by the *constructor's*
+/// signature (it becomes a `PhantomData` lifetime of the returned
+/// `Ep`), so this step only carries the raw pair through one call.
+struct BindStep {
+    fid: *mut fi_sys::bindings::fid,
+    flags: u64,
+}
+
+impl BindStep {
+    /// The AV bind: flags 0 (fi_endpoint(3) reserves no AV bind flags).
+    fn av(res: &Av<'_>) -> BindStep {
+        BindStep {
+            fid: res.as_fid(),
+            flags: 0,
+        }
+    }
+
+    /// The TX CQ bind: `FI_TRANSMIT` routes send completions there.
+    fn cq_tx(cq: &Cq<'_>) -> BindStep {
+        BindStep {
+            fid: cq.as_fid(),
+            flags: fi_sys::bindings::FI_TRANSMIT as u64,
+        }
+    }
+
+    /// The RX CQ bind: `FI_RECV` routes receive completions there.
+    fn cq_rx(cq: &Cq<'_>) -> BindStep {
+        BindStep {
+            fid: cq.as_fid(),
+            flags: fi_sys::bindings::FI_RECV as u64,
+        }
+    }
+
+    /// The TX counter bind: `FI_SEND` counts successful sends.
+    fn cntr_tx(cntr: &Cntr<'_>) -> BindStep {
+        BindStep {
+            fid: cntr.as_fid(),
+            flags: fi_sys::bindings::FI_SEND as u64,
+        }
+    }
+
+    /// The RX counter bind: `FI_RECV` counts successful receives.
+    fn cntr_rx(cntr: &Cntr<'_>) -> BindStep {
+        BindStep {
+            fid: cntr.as_fid(),
+            flags: fi_sys::bindings::FI_RECV as u64,
+        }
+    }
+
+    /// The shared receive context bind: flags 0 (the only bind the
+    /// shared-context model defines, fabtests shared_ctx.c).
+    fn srx(res: &Srx<'_>) -> BindStep {
+        BindStep {
+            fid: res.as_fid(),
+            flags: 0,
+        }
+    }
+}
+
+impl Ep<'_, '_, '_, '_, '_, '_> {
     pub(crate) fn as_fid_ep(&self) -> *mut fi_sys::bindings::fid_ep {
         self.fid
     }
@@ -302,7 +556,7 @@ impl Ep<'_, '_, '_, '_> {
     }
 }
 
-impl Drop for Ep<'_, '_, '_, '_> {
+impl Drop for Ep<'_, '_, '_, '_, '_, '_> {
     fn drop(&mut self) {
         if !self.fid.is_null() {
             // SAFETY: `self.fid` is the handle fi_endpoint returned;
