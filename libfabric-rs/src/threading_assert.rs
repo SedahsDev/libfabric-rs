@@ -59,6 +59,13 @@ mod asserts {
     assert_not_impl_any!(crate::eq::Eq<'static>: Send, Sync);
     assert_not_impl_any!(crate::coll::AvSet<'static, 'static>: Send, Sync);
     assert_not_impl_any!(crate::coll::Mc<'static>: Send, Sync);
+    // The join-capable endpoint wrapper: carries the (already
+    // pinned) Ep, so it is !Send/!Sync automatically — pinned
+    // explicitly anyway, same discipline as every handle.
+    assert_not_impl_any!(
+        crate::coll::CollEp<'static, 'static, 'static, 'static, 'static>: Send,
+        Sync
+    );
 
     // POD values copied out of libfabric carry no handle, but they do
     // carry raw pointers (op_context, buf, err_data), so the type

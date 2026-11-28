@@ -163,6 +163,36 @@
 //! assert_send::<Mc<'static>>();
 //! ```
 //!
+//! ```compile_fail
+//! // CollEp is pinned !Send: the join-capable endpoint carries the
+//! // wrapped Ep (itself !Send), so safe code must not move it
+//! // across threads either.
+//! use libfabric_rs::coll::CollEp;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<CollEp<'static, 'static, 'static, 'static, 'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // The join is unreachable on a plain Ep: `join_collective` lives
+//! // on CollEp, the ONLY type Domain::endpoint_coll produces (it
+//! // binds the EQ before enable — a join on an EQ-less caps ep is
+//! // accepted by 1.22.0 and the first progress pump segfaults,
+//! // probes/epic5_fix_probe.c cell N1 — so the wrapper makes it a
+//! // type error, not a runtime check).
+//! use libfabric_rs::coll::AvSet;
+//! use libfabric_rs::ep::Ep;
+//! use libfabric_rs::FiAddr;
+//! use std::os::raw::c_void;
+//! fn join_plain_ep(
+//!     ep: &Ep<'_, '_, '_, '_, '_, '_, '_>,
+//!     set: &AvSet<'_, '_>,
+//!     coll_addr: FiAddr,
+//!     context: *mut c_void,
+//! ) {
+//!     let _ = ep.join_collective(coll_addr, set, context);
+//! }
+//! ```
+//!
 //! # Completion semantics (honest docs, no papering over)
 //!
 //! libfabric is request/CQ-based, unlike UCX's status-return calls: data
@@ -187,8 +217,9 @@
 //! bound TX CQ with the posted `context` pointer (a READ and every
 //! fetching/comparing atomic are transmit-side requests — their
 //! result buffers are written lazily and trustworthy only after the
-//! `inject_write` produces **no** send completion,
-//! exactly like `tinject`. The Epic 5 collective operations follow
+//! completion is READ from the bound TX CQ); `inject_write` produces
+//! **no** send completion, exactly like `tinject`. The Epic 5
+//! collective operations follow
 //! the same discipline with one probed quirk: every collective
 //! completion ([`coll`] barrier/barrier2/broadcast/allreduce/
 //! allgather, `tcp;ofi_rxm` 1.22.0) surfaced in the bound **TX** CQ
@@ -228,7 +259,9 @@ mod testing;
 pub use atomic::{AtomicElem, AtomicOp, CompareAtomicOp, FetchAtomicOp};
 pub use av::{Av, AvAttr, AvType, FiAddr, FI_ADDR_NOTAVAIL, FI_ADDR_UNSPEC};
 pub use cntr::{Cntr, CntrAttr, CntrEvents, CntrWait};
-pub use coll::{AvSet, AvSetAttr, CollAttr, CollOp, Mc, ReduceOp};
+pub use coll::{
+    AvSet, AvSetAttr, CollAttr, CollDataOp, CollEp, CollQuery, Mc, QueryDatatype, QueryOp, ReduceOp,
+};
 pub use cq::{Cq, CqAttr, CqErrEntry, CqFormat, TaggedEntry};
 pub use domain::Domain;
 pub use ep::Ep;
