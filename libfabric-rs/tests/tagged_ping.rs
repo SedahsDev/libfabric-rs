@@ -351,7 +351,7 @@ fn poll_read(cq: &Cq<'_>, what: &str) -> Result<TaggedEntry, Fail> {
 /// and drains completions between phases, so no completion can be
 /// pending at post time: any entry the progress-poll returns is a
 /// protocol bug and fails the PE loudly instead of being swallowed.
-const EAGAIN: i32 = -11; // FI_EAGAIN, stable errno
+const EAGAIN: i32 = -(fi_sys::bindings::FI_EAGAIN as i32); // from the bindings, not hardcoded
 
 fn post_retry(
     what: &str,

@@ -142,8 +142,13 @@
   `Ep<'d, 'av, 'tx, 'rx>` borrows the domain, AV and both CQs, so the
   close order (endpoint before every bound resource) is
   borrow-checked, not hoped for. `getname` (fi_getname) uses the
-  size-query pattern verified against 1.22 tcp/tcp;ofi_rxm (NULL
-  buffer → `-FI_ETOOSMALL` with the needed size through `len`).
+  size-query contract of fi_getname, probed live against 1.22
+  tcp/tcp;ofi_rxm (NULL buffer → rc=-257, the needed size through
+  `len`). `av_lookup`'s size query is the OTHER form — success-with-
+  size (rc=0 with the size through `len`, util_av.c's
+  ofi_ip_av_lookup) — and the two SAFETY comments + this entry now
+  say so separately. The first draft claimed both were -FI_ETOOSMALL;
+  the gate reviewer's live probe corrected av_lookup's half.
 
 - **Tagged messaging with honest completion semantics.** `tsend` /
   `trecv` are `unsafe` with per-operation CONTRACT docs (buffer valid

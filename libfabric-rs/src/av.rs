@@ -200,13 +200,20 @@ impl<'d> Av<'d> {
     pub fn lookup(&self, addr: FiAddr) -> Result<Vec<u8>, Error> {
         let mut len: usize = 0;
         // SAFETY: live owned AV handle; a NULL buffer with a valid
-        // length out-pointer is the size query — providers return
-        // -FI_ETOOSMALL with the needed size through `len` (verified
-        // against 1.22 tcp/tcp;ofi_rxm); `addr` is an opaque value the
-        // CONTRACT above requires to come from `insert`.
+        // length out-pointer is the size query — and av_lookup's size
+        // query is the SUCCESS-WITH-SIZE pattern, unlike fi_getname's
+        // -FI_ETOOSMALL: util_av.c's ofi_ip_av_lookup memcpy's (into the
+        // NULL buffer it skips) and returns 0, then sets *addrlen =
+        // av->addrlen (verified by live probe against 1.22 tcp;ofi_rxm:
+        // rc=0, len=16, second call matches the inserted bytes — this is
+        // also why the roundtrip test accepts rc==0). `addr` is an
+        // opaque value the CONTRACT above requires to come from
+        // `insert`.
         let rc = unsafe {
             fi_sys::bindings::fi_shim_av_lookup(self.fid, addr, std::ptr::null_mut(), &mut len)
         };
+        // Accept rc==0 (success-with-size) and, defensively, the
+        // -FI_ETOOSMALL form a provider could legitimately use.
         if rc < 0 && rc != -(fi_sys::bindings::FI_ETOOSMALL as i32) {
             return Err(Error(rc));
         }
@@ -230,7 +237,9 @@ impl<'d> Av<'d> {
     }
 
     /// Render a raw provider address as a printable, provider-specific
-    /// string (`fi_av_straddr`), e.g. `"fi_addr_tcp://127.0.0.1:..."`.
+    /// string (`fi_av_straddr`), e.g. `"fi_sockaddr_in://127.0.0.1:..."` —
+    /// 1.22's `ofi_straddr` emits the `fi_sockaddr_in://` form, not
+    /// `fi_addr_tcp://`.
     ///
     /// Honest docs: the string is for **display and logging only**.
     /// libfabric has no str→addr inverse on the AV — `fi_av_insertsvc`

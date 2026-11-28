@@ -270,7 +270,10 @@ impl Ep<'_, '_, '_, '_> {
     /// synchronously into its own eager buffer, so the buffer may die
     /// the moment this returns — this operation is **safe** for that
     /// exact reason. **No send completion is generated** for an
-    /// inject; the peer's receive completion is the only evidence the
+    /// inject **that completes successfully** — a FAILED inject can
+    /// still queue an error completion into the error CQ (fi_msg.3's
+    /// wording), so drain errors the same way as other ops; the
+    /// peer's receive completion is the only evidence a successful
     /// operation happened, and `context` correlation does not apply.
     ///
     /// Returns `-FI_EMSGSIZE` (as `Err`) when `buf` exceeds the
