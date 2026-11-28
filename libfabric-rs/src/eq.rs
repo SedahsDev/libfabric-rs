@@ -6,7 +6,7 @@
 //! completions, which go to [`Cq`](crate::cq::Cq) — through an event
 //! queue bound to the endpoint. This crate's v1 surface needs the EQ
 //! for exactly one flow: the collective join
-//! ([`Ep::join_collective`](crate::ep::Ep::join_collective)), whose
+//! ([`CollEp::join_collective`](crate::coll::CollEp::join_collective)), whose
 //! contract is "the endpoint must be bound to an EQ before calling
 //! `fi_join_collective`" (fi_collective(3)) and whose completion is
 //! reported as an `FI_JOIN_COMPLETE` EQ event (probed: the event
@@ -47,9 +47,11 @@ pub enum EqEvent {
     /// `FI_AV_COMPLETE`: address-vector insertion event.
     AvComplete,
     /// `FI_JOIN_COMPLETE`: the join operation of
-    /// [`Ep::join_collective`](crate::ep::Ep::join_collective)
+    /// [`CollEp::join_collective`](crate::coll::CollEp::join_collective)
     /// finished — the `fid_mc` it returned is now a usable group
     /// handle (the probed join flow, `probes/epic5_probe.c` pass D).
+    /// Note the event's `fid` is the parent group's handle, not the
+    /// returned `mc` — see [`EqEntry::fid`].
     JoinComplete,
 }
 
@@ -71,19 +73,34 @@ impl EqEvent {
     }
 }
 
-/// One EQ event read out of the queue: the event id plus the
-/// `fi_eq_cm_entry`/`fi_eq_entry` payload (the `fid` the event is
-/// about, and any trailing event data copied out).
+/// One EQ event read out of the queue: the event id plus the entry
+/// payload (the `fid` the event is about, and any trailing event
+/// data copied out).
 #[derive(Debug, PartialEq)]
 pub struct EqEntry {
     /// Which event fired.
     pub event: EqEvent,
-    /// The `fid` the event concerns: for
-    /// [`EqEvent::JoinComplete`] the `fid_mc` returned by
-    /// [`Ep::join_collective`](crate::ep::Ep::join_collective)
-    /// (probed: it equals the `fid` behind the returned `Mc`).
-    /// A raw libfabric handle pointer — opaque here, never
-    /// dereferenced by this crate.
+    /// The `fid` the event concerns — a raw libfabric handle
+    /// pointer, opaque here, never dereferenced by this crate.
+    ///
+    /// Parsing note: the provider writes different entry structs
+    /// for different events; [`Eq::read`] hands the provider a
+    /// 16-byte `fi_eq_cm_entry`-shaped buffer with trailing slack,
+    /// while the join event is actually a 24-byte `fi_eq_entry`
+    /// (`{fid, context, data}`, prov/coll/src/coll_coll.c
+    /// `coll_join_comp`). `fid` is the first field of both structs,
+    /// so the pointer read below is correct; the `context`/`data`
+    /// tail is carried in [`EqEntry::data`] rather than typed.
+    ///
+    /// For [`EqEvent::JoinComplete`] this is **NOT** the `fid_mc`
+    /// the caller's join returned: 1.22.0's `coll_join_comp` writes
+    /// `&coll_op->mc->mc_fid.fid` — the handle of the PARENT group
+    /// the join goes through — which differs from the new `mc`
+    /// (probed, `probes/epic5_fix_probe.c` cell E1: `same=0`). Do
+    /// not use this field to correlate the event with an
+    /// [`Mc`](crate::coll::Mc);
+    /// the posted `context` (in [`EqEntry::data`]) is the join's
+    /// correlation key.
     pub fid: *mut std::os::raw::c_void,
     /// Trailing event bytes beyond the entry header, copied out of
     /// the queue (empty when the provider wrote none).
