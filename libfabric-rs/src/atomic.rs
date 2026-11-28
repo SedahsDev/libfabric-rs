@@ -107,7 +107,7 @@ impl CompareAtomicOp {
     }
 }
 
-impl Ep<'_, '_, '_, '_, '_, '_> {
+impl Ep<'_, '_, '_, '_, '_, '_, '_> {
     /// Non-fetching remote atomic (`fi_atomic`): apply `op` to the
     /// `operands.len()` remote cells of type `T` starting at
     /// `remote_addr` in the peer's region `mr_key`. Returns when the
