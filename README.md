@@ -30,10 +30,13 @@ Threading: all object handles are pinned `!Send + !Sync` (compile_fail doctests 
 Requires libfabric **API 1.22** headers + library (enforced at build time; the guard runs in every mode):
 
 ```bash
-export FI_PREFIX=$HOME/opt/libfabric   # or install to /usr, or have pkg-config find it
+export FI_PREFIX=$HOME/opt/libfabric
+export LD_LIBRARY_PATH=$FI_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}  # for cargo test / binaries
 cargo build --workspace
 cargo test --workspace                # real fi_getinfo/fi_fabric/fi_domain, no skip path
 ```
+
+Note: `fi-sys` adds an rpath to `$FI_PREFIX/lib` for its own artifacts, but cargo does not propagate a dependency's link-args to dependent crates' binaries — set `LD_LIBRARY_PATH` (as above, the ucx-sys pattern) when running `libfabric-rs` tests or binaries.
 
 `FI_GENERATE_BINDINGS=1` regenerates bindings into `OUT_DIR` via bindgen (needs `libclang`); the default build uses the committed `src/bindings.rs` and never needs bindgen.
 
