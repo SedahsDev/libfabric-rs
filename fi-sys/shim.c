@@ -211,3 +211,67 @@ int fi_shim_compare_atomicvalid(struct fid_ep *ep, enum fi_datatype datatype,
 {
     return fi_compare_atomicvalid(ep, datatype, op, count);
 }
+
+/* Epic 4 — counters / shared receive context / scalable endpoints: as
+ * before, each wrapper calls the real static-inline libfabric dispatcher
+ * so ops-table lookup and flag handling stay libfabric's own. */
+
+int fi_shim_cntr_open(struct fid_domain *domain, struct fi_cntr_attr *attr,
+                      struct fid_cntr **cntr, void *context)
+{
+    return fi_cntr_open(domain, attr, cntr, context);
+}
+
+uint64_t fi_shim_cntr_read(struct fid_cntr *cntr)
+{
+    return fi_cntr_read(cntr);
+}
+
+uint64_t fi_shim_cntr_readerr(struct fid_cntr *cntr)
+{
+    return fi_cntr_readerr(cntr);
+}
+
+int fi_shim_cntr_add(struct fid_cntr *cntr, uint64_t value)
+{
+    return fi_cntr_add(cntr, value);
+}
+
+int fi_shim_cntr_set(struct fid_cntr *cntr, uint64_t value)
+{
+    return fi_cntr_set(cntr, value);
+}
+
+int fi_shim_cntr_wait(struct fid_cntr *cntr, uint64_t threshold, int timeout)
+{
+    return fi_cntr_wait(cntr, threshold, timeout);
+}
+
+int fi_shim_srx_context(struct fid_domain *domain, struct fi_rx_attr *attr,
+                        struct fid_ep **rx_ep, void *context)
+{
+    return fi_srx_context(domain, attr, rx_ep, context);
+}
+
+int fi_shim_scalable_ep(struct fid_domain *domain, struct fi_info *info,
+                        struct fid_ep **sep, void *context)
+{
+    return fi_scalable_ep(domain, info, sep, context);
+}
+
+int fi_shim_tx_context(struct fid_ep *ep, int index, struct fi_tx_attr *attr,
+                       struct fid_ep **tx_ep, void *context)
+{
+    return fi_tx_context(ep, index, attr, tx_ep, context);
+}
+
+int fi_shim_rx_context(struct fid_ep *ep, int index, struct fi_rx_attr *attr,
+                       struct fid_ep **rx_ep, void *context)
+{
+    return fi_rx_context(ep, index, attr, rx_ep, context);
+}
+
+fi_addr_t fi_shim_rx_addr(fi_addr_t fi_addr, int rx_index, int rx_ctx_bits)
+{
+    return fi_rx_addr(fi_addr, rx_index, rx_ctx_bits);
+}

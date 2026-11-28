@@ -26,8 +26,10 @@ Two layers, per the charter:
 | MRs: `fi_mr_reg`/`fi_mr_regattr` (`Mr`, access/key/desc accessors, borrow-checked close order) | done |
 | RMA: `fi_write`/`fi_read`/`fi_inject_write` (remote_addr + mr_key model, per-op CONTRACTs) | done |
 | Atomics: `fi_atomic`/`fi_fetch_atomic`/`fi_compare_atomic` + `fi_*_atomicvalid` (typed i64/u64 surface) | done |
-| Counters (`fi_cntr_*`) | planned (v1 scope) |
-| Scalable endpoints, shared Rx contexts, collectives | planned (v1 scope) |
+| Counters: `fi_cntr_open` + add/set/read/readerr/wait (`Cntr`, threshold semantics, multi-ep binding) | done |
+| Shared Rx contexts: `fi_srx_context` + `Srx::trecv` (one queue bound to many endpoints, probed provider matrix) | done |
+| Scalable endpoints: `fi_scalable_ep` + `fi_tx_context`/`fi_rx_context` + `fi_rx_addr` addressing (probed matrix; live on `sockets`) | done |
+| Collectives | planned (v1 scope) |
 | Provider-specific `fi_ext_*` surfaces | out of v1 scope |
 
 Threading: all object handles are pinned `!Send + !Sync` (compile_fail doctests + a static-assert matrix). libfabric's FI_THREAD_* models are application contracts, not properties a raw wrapper can vouch for — the ucx-rs #235/#48 lesson. Per-model wrappers arrive with their own audited SAFETY docs.
