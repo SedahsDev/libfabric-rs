@@ -187,7 +187,10 @@ fn main() {
     check_libfabric_version(&include_dir);
 
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    // rpath so test/binary invocations load this libfabric, not a system one.
+    // rpath for THIS crate's own artifacts (tests, binaries). Cargo does
+    // not propagate a dependency's link-args to dependent crates, so
+    // libfabric-rs test binaries need LD_LIBRARY_PATH=<lib> (documented in
+    // the README, the ucx-sys pattern).
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
     println!("cargo:rustc-link-lib=fabric");
 

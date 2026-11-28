@@ -72,3 +72,17 @@
   a negative test that fake 1.21 headers fail the version guard.
   Runners are x86_64; aarch64 (Spark GB10) is covered locally in later
   epics per the charter.
+
+### Fixed (within the PR)
+
+- **`LD_LIBRARY_PATH` for dependent crates' test binaries.** fi-sys's
+  rpath link-arg only reaches fi-sys's own artifacts (cargo does not
+  propagate a dependency's link-args to dependents — first CI run
+  caught this: `libfabric-rs` test binaries could not load
+  `libfabric.so.1`). CI now sets `LD_LIBRARY_PATH=$FI_PREFIX/lib` and
+  the README documents it (the ucx-sys pattern).
+- **Version guard ordering.** The guard now runs FIRST in build.rs, in
+  every mode: a wrong-API `FI_PREFIX` fails with the clear version
+  message instead of a C-compiler include error from the shim compile
+  (caught by the local negative probe).
+

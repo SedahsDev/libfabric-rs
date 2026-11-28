@@ -64,12 +64,15 @@ jobs:
           make -j"$(nproc)"
           make install
 
-      - name: Set FI_PREFIX
-        run: echo "FI_PREFIX=/opt/libfabric-$LIBFABRIC_VER" >> "$GITHUB_ENV"
+      - name: Set FI_PREFIX (+ LD_LIBRARY_PATH)
+        run: |
+          echo "FI_PREFIX=/opt/libfabric-$LIBFABRIC_VER" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/opt/libfabric-$LIBFABRIC_VER/lib" >> "$GITHUB_ENV"
 
       # Fail fast if the restored or built install is not the expected
-      # version. build.rs adds an rpath to $FI_PREFIX/lib, so the tests
-      # load this install, not a system libfabric.
+      # version. Note the tests load this install via LD_LIBRARY_PATH
+      # (set below): fi-sys's rpath link-arg only reaches fi-sys's own
+      # artifacts, not dependent crates' binaries.
       - name: Check the libfabric version
         shell: bash -eo pipefail {0}
         run: |
@@ -127,8 +130,10 @@ jobs:
           make -j"$(nproc)"
           make install
 
-      - name: Set FI_PREFIX
-        run: echo "FI_PREFIX=/opt/libfabric-$LIBFABRIC_VER" >> "$GITHUB_ENV"
+      - name: Set FI_PREFIX (+ LD_LIBRARY_PATH)
+        run: |
+          echo "FI_PREFIX=/opt/libfabric-$LIBFABRIC_VER" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/opt/libfabric-$LIBFABRIC_VER/lib" >> "$GITHUB_ENV"
 
       - name: check
         run: cargo check --locked --all-targets
@@ -181,8 +186,10 @@ jobs:
           make -j"$(nproc)"
           make install
 
-      - name: Set FI_PREFIX
-        run: echo "FI_PREFIX=/opt/libfabric-$LIBFABRIC_VER" >> "$GITHUB_ENV"
+      - name: Set FI_PREFIX (+ LD_LIBRARY_PATH)
+        run: |
+          echo "FI_PREFIX=/opt/libfabric-$LIBFABRIC_VER" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/opt/libfabric-$LIBFABRIC_VER/lib" >> "$GITHUB_ENV"
 
       - name: Check the libfabric version
         shell: bash -eo pipefail {0}
