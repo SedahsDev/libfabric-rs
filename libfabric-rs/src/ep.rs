@@ -7,6 +7,7 @@ use crate::av::{Av, FiAddr};
 use crate::cntr::Cntr;
 use crate::cq::Cq;
 use crate::domain::Domain;
+use crate::eq::Eq;
 use crate::error::{check, Error};
 use crate::info::Info;
 use crate::srx::Srx;
@@ -28,10 +29,12 @@ use std::marker::PhantomData;
 /// ([`Domain::endpoint_cntr`], TX with `FI_SEND` + RX with
 /// `FI_RECV`), a shared receive context
 /// ([`Domain::endpoint_srx`], flags 0), or both
-/// ([`Domain::endpoint_cntr_srx`]). Their borrows are lifetime
-/// parameters `'c`/`'sr` of this type, so the close order (endpoint
-/// before counters/srx, like before every bound resource) is
-/// borrow-checked, not hoped for.
+/// ([`Domain::endpoint_cntr_srx`]); Epic 5 adds the event queue of
+/// the collective join lifecycle ([`Domain::endpoint_coll`], flags
+/// 0 — the EQ every `fi_join_collective` completes into). Their
+/// borrows are lifetime parameters `'c`/`'sr`/`'eq` of this type, so
+/// the close order (endpoint before counters/srx/EQ, like before
+/// every bound resource) is borrow-checked, not hoped for.
 ///
 /// SAFETY: this type KEEPS sole ownership of the `fid_ep` returned
 /// by `fi_endpoint` — closed exactly once, in `Drop`, via `fi_close` —
@@ -44,8 +47,17 @@ use std::marker::PhantomData;
 /// `!Send + !Sync` (charter discipline, `src/threading_assert.rs`): the
 /// domain's FI_THREAD_* model is unknown to this wrapper, so safe code
 /// may not move or share an `Ep` across threads.
-pub struct Ep<'d, 'av, 'tx, 'rx, 'c, 'sr> {
+pub struct Ep<'d, 'av, 'tx, 'rx, 'c, 'sr, 'eq> {
     fid: *mut fi_sys::bindings::fid_ep,
+    /// Whether the `fi_info` this endpoint was created from had
+    /// `FI_COLLECTIVE` in its caps — the constructor's own reading of
+    /// its input, kept because the collective surface needs it: on
+    /// 1.22.0, calling `fi_join_collective` on an rxm ep built
+    /// WITHOUT the cap derefs a NULL `util_coll_ep` inside
+    /// `rxm_join_coll` (probes/epic5_probe.c pass C;
+    /// prov/rxm/src/rxm_ep.c). The wrapper refuses the join for
+    /// non-collective eps instead of trusting the provider to check.
+    from_coll_info: bool,
     _domain: PhantomData<&'d Domain<'d>>,
     _av: PhantomData<&'av Av<'d>>,
     _tx_cq: PhantomData<&'tx Cq<'d>>,
@@ -53,6 +65,7 @@ pub struct Ep<'d, 'av, 'tx, 'rx, 'c, 'sr> {
     _tx_cntr: PhantomData<&'c Cntr<'d>>,
     _rx_cntr: PhantomData<&'c Cntr<'d>>,
     _srx: PhantomData<&'sr Srx<'d>>,
+    _eq: PhantomData<&'eq Eq<'eq>>,
 }
 
 impl<'d> Domain<'d> {
@@ -72,7 +85,7 @@ impl<'d> Domain<'d> {
         av: &'av Av<'d>,
         tx: &'tx Cq<'d>,
         rx: &'rx Cq<'d>,
-    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'd, 'd>, Error> {
+    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'd, 'd, 'd>, Error> {
         let fid = self.ep_create(info)?;
         // SAFETY: `fid` is the live owned endpoint handle; the bound
         // fids are live (borrowed for the endpoint's whole lifetime);
@@ -85,6 +98,7 @@ impl<'d> Domain<'d> {
         )?;
         Ok(Ep {
             fid,
+            from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
             _domain: PhantomData,
             _av: PhantomData,
             _tx_cq: PhantomData,
@@ -92,6 +106,7 @@ impl<'d> Domain<'d> {
             _tx_cntr: PhantomData,
             _rx_cntr: PhantomData,
             _srx: PhantomData,
+            _eq: PhantomData,
         })
     }
 
@@ -118,7 +133,7 @@ impl<'d> Domain<'d> {
         rx: &'rx Cq<'d>,
         tx_cntr: &'c Cntr<'d>,
         rx_cntr: &'c Cntr<'d>,
-    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'd>, Error> {
+    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'd, 'd>, Error> {
         let fid = self.ep_create(info)?;
         // SAFETY: as endpoint(), plus two live counter handles bound
         // with the FI_SEND/FI_RECV completion-route bits.
@@ -134,6 +149,7 @@ impl<'d> Domain<'d> {
         )?;
         Ok(Ep {
             fid,
+            from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
             _domain: PhantomData,
             _av: PhantomData,
             _tx_cq: PhantomData,
@@ -141,6 +157,7 @@ impl<'d> Domain<'d> {
             _tx_cntr: PhantomData,
             _rx_cntr: PhantomData,
             _srx: PhantomData,
+            _eq: PhantomData,
         })
     }
 
@@ -162,7 +179,7 @@ impl<'d> Domain<'d> {
         tx: &'tx Cq<'d>,
         rx: &'rx Cq<'d>,
         srx: &'sr Srx<'d>,
-    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'd, 'sr>, Error> {
+    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'd, 'sr, 'd>, Error> {
         let fid = self.ep_create(info)?;
         // SAFETY: as endpoint(), plus the live srx handle bound with
         // flags 0 (the only bind the shared-context model defines).
@@ -177,6 +194,7 @@ impl<'d> Domain<'d> {
         )?;
         Ok(Ep {
             fid,
+            from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
             _domain: PhantomData,
             _av: PhantomData,
             _tx_cq: PhantomData,
@@ -184,6 +202,7 @@ impl<'d> Domain<'d> {
             _tx_cntr: PhantomData,
             _rx_cntr: PhantomData,
             _srx: PhantomData,
+            _eq: PhantomData,
         })
     }
 
@@ -211,7 +230,7 @@ impl<'d> Domain<'d> {
         tx_cntr: &'c Cntr<'d>,
         rx_cntr: &'c Cntr<'d>,
         srx: &'sr Srx<'d>,
-    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'sr>, Error> {
+    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'sr, 'd>, Error> {
         let fid = self.ep_create(info)?;
         // SAFETY: as endpoint_cntr(), plus the live srx handle bound
         // with flags 0.
@@ -228,6 +247,7 @@ impl<'d> Domain<'d> {
         )?;
         Ok(Ep {
             fid,
+            from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
             _domain: PhantomData,
             _av: PhantomData,
             _tx_cq: PhantomData,
@@ -235,6 +255,62 @@ impl<'d> Domain<'d> {
             _tx_cntr: PhantomData,
             _rx_cntr: PhantomData,
             _srx: PhantomData,
+            _eq: PhantomData,
+        })
+    }
+
+    /// The collective-join endpoint: [`Domain::endpoint`], plus the
+    /// event queue `eq` bound with flags 0 before `fi_enable` — the
+    /// bind fi_collective(3) demands ("an endpoint must be bound to
+    /// an event queue prior to calling fi_join_collective"; the
+    /// completion arrives as an `FI_JOIN_COMPLETE` EQ event, probed in
+    /// `probes/epic5_probe.c` pass D).
+    ///
+    /// For the join to be accepted, `info` must be an
+    /// `FI_COLLECTIVE`-caps record (the getinfo pass B of the same
+    /// probe): on 1.22.0 only `tcp;ofi_rxm` answers that hint, and a
+    /// join on an ep built from a cap-less record is at best
+    /// `-FI_ENOSYS` and at worst a provider NULL-deref (rxm's
+    /// `rxm_join_coll`). [`Ep::join_collective`](crate::ep::Ep::join_collective)
+    /// refuses the call for eps built without the cap, using the
+    /// caps this constructor records.
+    pub fn endpoint_coll<'av, 'tx, 'rx, 'eq>(
+        &'d self,
+        info: &Info<'_>,
+        av: &'av Av<'d>,
+        eq: &'eq Eq<'_>,
+        tx: &'tx Cq<'d>,
+        rx: &'rx Cq<'d>,
+    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'd, 'd, 'eq>, Error> {
+        let fid = self.ep_create(info)?;
+        // SAFETY: as endpoint(), plus the live EQ handle bound with
+        // flags 0 (fi_ep_bind(3) reserves no EQ bind flags; the probe
+        // binds its EQ exactly this way before enabling).
+        self.ep_bring_up(
+            fid,
+            &[
+                BindStep::av(av),
+                BindStep::eq(eq),
+                BindStep::cq_tx(tx),
+                BindStep::cq_rx(rx),
+            ],
+        )?;
+        Ok(Ep {
+            fid,
+            from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
+            _domain: PhantomData,
+            _av: PhantomData,
+            _tx_cq: PhantomData,
+            _rx_cq: PhantomData,
+            _tx_cntr: PhantomData,
+            _rx_cntr: PhantomData,
+            _srx: PhantomData,
+            // SAFETY note on the 'eq variance: `eq: &'eq Eq<'feq>`
+            // for some fabric lifetime 'feq outlives 'eq; Eq<'_> is
+            // covariant in its parameter (PhantomData<&Fabric>
+            // borrow), so shortening to &'eq Eq<'eq> is the same
+            // borrow, not a new promise.
+            _eq: PhantomData,
         })
     }
 
@@ -369,11 +445,29 @@ impl BindStep {
             flags: 0,
         }
     }
+
+    /// The event-queue bind: flags 0 (fi_ep_bind(3) reserves no EQ
+    /// bind flags; this is the bind the collective-join contract
+    /// requires, fi_collective(3)).
+    fn eq(res: &Eq<'_>) -> BindStep {
+        BindStep {
+            fid: res.as_fid(),
+            flags: 0,
+        }
+    }
 }
 
-impl Ep<'_, '_, '_, '_, '_, '_> {
+impl Ep<'_, '_, '_, '_, '_, '_, '_> {
     pub(crate) fn as_fid_ep(&self) -> *mut fi_sys::bindings::fid_ep {
         self.fid
+    }
+
+    /// Whether this ep was built from an `FI_COLLECTIVE`-caps info
+    /// record — the gate input for
+    /// [`join_collective`](crate::ep::Ep::join_collective) (the
+    /// probed 1.22.0 rxm NULL-deref hazard, see the struct docs).
+    pub(crate) fn coll_caps(&self) -> bool {
+        self.from_coll_info
     }
 
     /// This endpoint's raw provider address (`fi_getname`), the byte
@@ -556,7 +650,7 @@ impl Ep<'_, '_, '_, '_, '_, '_> {
     }
 }
 
-impl Drop for Ep<'_, '_, '_, '_, '_, '_> {
+impl Drop for Ep<'_, '_, '_, '_, '_, '_, '_> {
     fn drop(&mut self) {
         if !self.fid.is_null() {
             // SAFETY: `self.fid` is the handle fi_endpoint returned;

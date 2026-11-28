@@ -21,7 +21,7 @@ use crate::info::{FabricInfo, Info};
 /// the stack at all cannot exercise these tests).
 pub(crate) fn with_ep_stack<F>(av_attr: &AvAttr, mut f: F)
 where
-    F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_, '_, '_>),
+    F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_, '_, '_, '_>),
 {
     walk(av_attr, 0, &mut f);
 }
@@ -33,7 +33,7 @@ where
 /// when no provider can build the stack with those capabilities.
 pub(crate) fn with_rma_stack<F>(mut f: F)
 where
-    F: FnMut(&Ep<'_, '_, '_, '_, '_, '_>),
+    F: FnMut(&Ep<'_, '_, '_, '_, '_, '_, '_>),
 {
     let need = (fi_sys::bindings::FI_RMA | fi_sys::bindings::FI_ATOMICS) as u64;
     let list = FabricInfo::get_with_caps(
@@ -50,7 +50,7 @@ where
 
 fn walk<F>(av_attr: &AvAttr, need_caps: u64, f: &mut F)
 where
-    F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_, '_, '_>),
+    F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_, '_, '_, '_>),
 {
     let list = FabricInfo::get().expect("fi_getinfo failed");
     walk_list(&list, av_attr, need_caps, f);
@@ -58,7 +58,7 @@ where
 
 fn walk_list<F>(list: &FabricInfo, av_attr: &AvAttr, need_caps: u64, f: &mut F)
 where
-    F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_, '_, '_>),
+    F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_, '_, '_, '_>),
 {
     let mut last: Option<String> = None;
     let mut matched = 0usize;
@@ -97,7 +97,7 @@ where
 
 fn try_stack<F>(info: &Info<'_>, av_attr: &AvAttr, f: &mut F) -> Result<(), Error>
 where
-    F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_, '_, '_>),
+    F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_, '_, '_, '_>),
 {
     let fabric = Fabric::new(info)?;
     let domain = Domain::new(&fabric, info)?;
