@@ -204,3 +204,117 @@
   tag/len/buf/data for TX completions by design. Assertions now
   correlate sends by `op_context` (the documented key) and assert
   tags on the receive side.
+
+
+## v0.1.0-dev — Epic 3 PR: memory regions, RMA, remote atomics
+
+### Added
+
+- **`fi-sys` shim growth (Epic 3 set, nothing speculative).** New
+  extern wrappers for the static-inline dispatchers this PR wraps:
+  `fi_shim_allocinfo` (`fi_allocinfo`, needed for capability-hinted
+  getinfo), `fi_shim_mr_reg`/`mr_regattr`/`mr_desc`/`mr_key`
+  (domain->mr), `fi_shim_write`/`read`/`inject_write` (ep->rma), and
+  `fi_shim_atomic`/`fetch_atomic`/`compare_atomic`/
+  `atomicvalid`/`fetch_atomicvalid`/`compare_atomicvalid`
+  (ep->atomic). The committed bindings were regenerated via
+  `FI_GENERATE_BINDINGS=1` and copied back: the diff is exactly the 14
+  new extern declarations, zero churn elsewhere.
+
+- **`mr`: memory regions.** `Mr<'d>` (`fi_mr_reg`/`fi_mr_regattr`,
+  closed in `Drop` via `fi_close`, borrowing its `Domain` so the close
+  order — MR before domain — is borrow-checked). `MrAccess` (the
+  FI_READ/FI_WRITE/FI_RECV/FI_SEND/FI_REMOTE_READ/FI_REMOTE_WRITE
+  access bits, `|`-composable), `MrAttr` (offset/requested_key/context
+  builder mirroring `fi_mr_attr`), and the accessors: `Mr::key`
+  (`fi_mr_key` — the value a remote peer addresses the region with),
+  `Mr::desc` (`fi_mr_desc` — documented as provider-LOCAL: a remote
+  peer never uses it, fi_rma.3), `Mr::len`. The SAFETY docs state what
+  the type KEEPS (sole fid ownership, borrow-checked close order) and
+  the CONTRACT it demands: the buffer must outlive the `Mr` and stay
+  mapped/valid for the whole registration — the registration covers
+  EXACTLY the bytes passed, and providers with `FI_MR_ALLOCATED` make
+  freeing/mmapping under it UB. Honest `requested_key` docs: honored
+  only by providers without `FI_MR_PROV_KEY` — verified on 1.22.0,
+  `tcp;ofi_rxm` (mr_mode 0) returns the requested key as-is, `tcp`
+  (mr_mode FI_MR_BASIC) assigns its own.
+
+- **`rma`: one-sided reads and writes.** `Ep::write` / `Ep::read`
+  (unsafe, per-op CONTRACT: buffer valid and untouched until the TX-CQ
+  completion with the posted `context` is read; `remote_addr`+`mr_key`
+  address the peer's region; a range outside it is provider-level UB,
+  not an error return) and `Ep::inject_write` (safe — the provider
+  copies synchronously, and **no send completion is generated**, like
+  `fi_tinject`; `-FI_EMSGSIZE` documented for the inject_size limit).
+  The addressing model is stated on the ops per fi_mr.3: a 0-based
+  offset into the peer's region when the peer's `mr_mode` lacks
+  `FI_MR_VIRT_ADDR` (verified: 1.22.0 `tcp;ofi_rxm`, mr_mode 0), the
+  peer's virtual address when set — the application's address exchange
+  must agree on the convention. desc is NULL with the same
+  `FI_MR_LOCAL` caveat as the tagged ops.
+
+- **`atomic`: remote atomics on a typed i64/u64 surface.**
+  `AtomicElem` (sealed trait: `i64`→`FI_INT64`, `u64`→`FI_UINT64`) so
+  no fabricated datatype value can reach the provider; `AtomicOp`
+  (Write=`FI_ATOMIC_WRITE`, Add=`FI_SUM` — the integer add op of
+  fi_atomic.3, there is no FI_ATOMIC_ADD opcode), `FetchAtomicOp`
+  (Add, Read=`FI_ATOMIC_READ`), `CompareAtomicOp` (Cswap=`FI_CSWAP`).
+  `Ep::atomic`/`fetch_atomic`/`compare_atomic` are unsafe with
+  per-op CONTRACTs (operands/compares/results all valid until the TX
+  completion is read — results are written lazily; slice counts
+  asserted equal; count 0 rejected), and `Ep::atomic_valid`/
+  `fetch_atomic_valid`/`compare_atomic_valid` are the safe `fi_*`
+  probes returning `Ok(max_count)` or the provider's rejection errno.
+  Rejections are errors, never UB: the observed 1.22.0 `tcp;ofi_rxm`
+  matrix (probed in C against the same ep) is documented on the probe
+  methods — atomic: Write/Add/Min/Max ok, Read + swaps rejected;
+  fetch: Write/Add/Min/Max/Read ok, swaps rejected; compare: CSWAP/
+  CSWAP_NE/MSWAP ok (max_count 1018), everything else rejected.
+
+- **Hinted getinfo.** `FabricInfo::get_with_caps(caps)` (getinfo with
+  `fi_allocinfo` hints, caps set, freed after the query) because the
+  one-sided surface needs providers that advertise the ops: verified
+  on 1.22.0 `tcp;ofi_rxm`, HINTLESS records report caps without
+  `FI_ATOMICS` (0x…13f0e) while the caps-hinted query returns
+  `FI_RMA|FI_ATOMICS` records (0x…13f1e) — and the multi-process test
+  asserts the record advertises them before building its endpoint.
+  `Info::caps()` exposes `fi_info.caps` for such selection.
+
+- **Threading pins grow.** `Mr` pinned `!Send + !Sync` (matrix in
+  `src/threading_assert.rs` + a compile_fail doctest in the crate
+  docs).
+
+- **Tests.** Unit: MR registration through both constructors with
+  accessor reads; the positive atomic-validity matrix on the first
+  caps-advertising provider (caps-hinted walk). Multi-process
+  (`tests/rma_amo_ping.rs`, the tagged_ping self-spawning pattern,
+  forced `tcp;ofi_rxm`): PE0 registers a 64-byte target (full access
+  set, requested_key 0x1234), asserts `mr.key() == 0x1234` (the mr_mode
+  0 contract), and sends the addressing pair to PE1 by tagged message;
+  PE1 then drives nine legs with a STRICT ping-pong (op → TX
+  completion → tagged ack → PE0 checks its own memory → tagged go →
+  next leg — the first C probe run showed a one-way ack lets PE1 run
+  ahead of PE0's checks, so the go message is load-bearing):
+  `fi_write` "RMA WRITE" (PE0 asserts the bytes), `fi_inject_write`
+  "INJECT" at +32 plus a 1-byte barrier write at +63 whose completion
+  orders the inject (the fabtests pattern; reliable ordered transport),
+  `fi_read` the bytes back (PE1 asserts the round trip),
+  `fi_atomic` i64←100, `fi_fetch_atomic` i64+=5 (PE1 asserts the
+  fetched 100, PE0 the 105), `fi_compare_atomic` i64 105→999 (both
+  sides assert), cswap u64 0→0xC0FFEE, a MISMATCHED i64 cswap (no
+  swap; PE1 asserts the returned old value 999, PE0 the untouched
+  cell), and `fi_fetch_atomic` ATOMIC_READ u64 (fetches 0xC0FFEE,
+  cell untouched). Every completion is correlated by `op_context`;
+  every op is posted through the EAGAIN retry + progress-poll path.
+
+### Fixed (within the PR)
+
+- **Caps-hinted bootstrap (found by the real 2-PE run).** The first
+  Rust run failed PE-side with `provider tcp;ofi_rxm lacks
+  FI_RMA|FI_ATOMICS caps: 0x18000000013f0e`: the HINTLESS getinfo
+  record for rxm does not advertise FI_ATOMICS, so the endpoint was
+  built from a record whose caps exclude the ops the legs post. The
+  C probe had used hints from the start, which is why it never hit
+  this. `FabricInfo::get_with_caps` (plus the `fi_shim_allocinfo`
+  shim) is the fix — the test builds its endpoint from the
+  caps-advertised record and asserts it.
