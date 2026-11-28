@@ -30,6 +30,38 @@ impl FabricInfo {
     /// capability set. Returns `-FI_ENODATA` as an error when no provider
     /// matches; treat an `Ok` list as non-empty.
     pub fn get() -> Result<FabricInfo, Error> {
+        FabricInfo::query(std::ptr::null_mut())
+    }
+
+    /// Enumerate providers requiring capability bits (`fi_getinfo` with
+    /// hints whose `caps` are exactly `caps`, everything else default).
+    /// This is how a caller that will post RMA or atomic operations
+    /// selects providers that implement them: verified on 1.22.0
+    /// `tcp;ofi_rxm`, the HINTLESS record advertises caps without
+    /// `FI_ATOMICS` (0x…13f0e) while the caps-hinted query returns
+    /// records with `FI_RMA | FI_ATOMICS` set (0x…13f1e).
+    ///
+    /// `caps` uses the `FI_*` capability bits (`FI_MSG`, `FI_TAGGED`,
+    /// `FI_RMA`, `FI_ATOMICS`, ...). Returns `-FI_ENODATA` when no
+    /// provider matches.
+    pub fn get_with_caps(caps: u64) -> Result<FabricInfo, Error> {
+        // SAFETY: fi_shim_allocinfo (fi_allocinfo) either returns a
+        // fully-zeroed fi_info with allocated sub-structs — freed
+        // exactly once below — or NULL, which the assert rejects.
+        let hints: *mut fi_sys::bindings::fi_info =
+            unsafe { fi_sys::bindings::fi_shim_allocinfo() };
+        assert!(!hints.is_null(), "fi_allocinfo failed");
+        // SAFETY: `hints` is the fresh allocinfo struct, writable for
+        // the duration of this function; caps is the only field set.
+        unsafe { (*hints).caps = caps };
+        let list = FabricInfo::query(hints);
+        // SAFETY: `hints` was allocated by fi_shim_allocinfo above and
+        // is freed exactly once, here — after the query that read it.
+        unsafe { fi_sys::bindings::fi_freeinfo(hints) };
+        list
+    }
+
+    fn query(hints: *mut fi_sys::bindings::fi_info) -> Result<FabricInfo, Error> {
         let mut head: *mut fi_sys::bindings::fi_info = std::ptr::null_mut();
         // SAFETY: `version` is the API this crate was COMPILED AGAINST —
         // hardcoded from the bindings' own version macros, per fi_setup(7):
@@ -39,8 +71,9 @@ impl FabricInfo {
         // .so's runtime version — paired with the documented rpath caveat,
         // a different libfabric.so.1 could negotiate a struct layout these
         // 1.22 bindings do not describe. `head` is a valid out-pointer;
-        // node/service/hints are NULL, which fi_getinfo documents as
-        // "match anything". On failure head stays NULL.
+        // node/service are NULL ("match anything"); `hints` is NULL (the
+        // hintless query) or an allocinfo struct the caller keeps alive
+        // until this call returns. On failure head stays NULL.
         let compiled_against = {
             let major = fi_sys::bindings::FI_MAJOR_VERSION;
             let minor = fi_sys::bindings::FI_MINOR_VERSION;
@@ -54,7 +87,7 @@ impl FabricInfo {
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
-                std::ptr::null(),
+                hints,
                 &mut head,
             )
         };
@@ -137,6 +170,16 @@ impl Info<'_> {
     /// The domain name, e.g. the interface or device this record targets.
     pub fn domain_name(&self) -> &str {
         self.cstr(self.domain_attr().name)
+    }
+
+    /// The capability bits this record advertises (`fi_info.caps`) as
+    /// the raw FI_* bit set (`FI_MSG`, `FI_TAGGED`, `FI_RMA`,
+    /// `FI_ATOMICS`, ... — the `fi-sys` constants). Callers that will
+    /// post RMA or atomic operations select records with those bits
+    /// set: a record without the capability gives no promise that its
+    /// endpoints accept the corresponding operations.
+    pub fn caps(&self) -> u64 {
+        self.info().caps
     }
 
     /// The raw `fi_info` pointer, for the crate-internal bootstrap calls

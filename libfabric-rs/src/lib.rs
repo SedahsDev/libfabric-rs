@@ -5,10 +5,14 @@
 //! This crate is the safe-as-possible surface over the raw `fi-sys`
 //! bindings: [`info`] (provider enumeration via `fi_getinfo`), [`fabric`]
 //! (`fi_fabric`), [`domain`] (`fi_domain`), [`av`] (address vectors,
-//! `fi_av_*`), [`cq`] (completion queues, `fi_cq_*`), and [`ep`]
+//! `fi_av_*`), [`cq`] (completion queues, `fi_cq_*`), [`ep`]
 //! (endpoints + tagged messaging, `fi_endpoint`/`fi_ep_bind`/
-//! `fi_enable`/`fi_tsend`/`fi_trecv`/`fi_tinject`). Later PRs add RMA,
-//! atomics and more per the charter's v1 scope.
+//! `fi_enable`/`fi_tsend`/`fi_trecv`/`fi_tinject`), [`mr`] (memory
+//! regions, `fi_mr_reg`/`fi_mr_regattr`), [`rma`] (one-sided writes
+//! and reads, `fi_write`/`fi_read`/`fi_inject_write`) and [`atomic`]
+//! (remote atomics, `fi_atomic`/`fi_fetch_atomic`/
+//! `fi_compare_atomic` + validity probes). Later PRs add counters,
+//! scalable endpoints and more per the charter's v1 scope.
 //!
 //! # Born LLM-generated
 //!
@@ -83,6 +87,14 @@
 //! assert_sync::<Ep<'static, 'static, 'static, 'static>>();
 //! ```
 //!
+//! ```compile_fail
+//! // Mr is pinned !Send: moving it to another thread via safe code
+//! // must not compile.
+//! use libfabric_rs::mr::Mr;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<Mr<'static>>();
+//! ```
+//!
 //! # Completion semantics (honest docs, no papering over)
 //!
 //! libfabric is request/CQ-based, unlike UCX's status-return calls: data
@@ -94,7 +106,16 @@
 //! operation's docs state its completion mechanism: `tsend`/`trecv`
 //! complete into the bound TX/RX CQ with the posted `context` pointer
 //! as the correlation key; `tinject` produces **no** send completion
-//! (the peer's receive completion is the only evidence).
+//! (the peer's receive completion is the only evidence). The Epic 3
+//! one-sided operations follow the same discipline: `write`, `read`,
+//! `atomic`, `fetch_atomic` and `compare_atomic` complete into the
+//! bound TX CQ with the posted `context` pointer (a READ and every
+//! fetching/comparing atomic are transmit-side requests — their
+//! result buffers are written lazily and trustworthy only after the
+//! completion is read); `inject_write` produces **no** send completion,
+//! exactly like `tinject`. The memory-region ([`mr::Mr`]) and
+//! addressing ([`rma`]) docs state the `remote_addr` + `mr_key` model
+//! and the per-provider `mr_mode` conventions.
 //!
 //! # Version
 //!
@@ -102,6 +123,7 @@
 //! version Beast and Spark run. The `fi-sys` build script rejects any
 //! other header API version at build time.
 
+pub mod atomic;
 pub mod av;
 pub mod cq;
 pub mod domain;
@@ -109,6 +131,8 @@ pub mod ep;
 pub mod error;
 pub mod fabric;
 pub mod info;
+pub mod mr;
+pub mod rma;
 
 #[cfg(test)]
 mod threading_assert;
@@ -116,6 +140,7 @@ mod threading_assert;
 #[cfg(test)]
 mod testing;
 
+pub use atomic::{AtomicElem, AtomicOp, CompareAtomicOp, FetchAtomicOp};
 pub use av::{Av, AvAttr, AvType, FiAddr, FI_ADDR_NOTAVAIL, FI_ADDR_UNSPEC};
 pub use cq::{Cq, CqAttr, CqErrEntry, CqFormat, TaggedEntry};
 pub use domain::Domain;
@@ -123,3 +148,4 @@ pub use ep::Ep;
 pub use error::Error;
 pub use fabric::Fabric;
 pub use info::{FabricInfo, Info};
+pub use mr::{Mr, MrAccess, MrAttr};

@@ -107,4 +107,92 @@ ssize_t fi_shim_trecv(struct fid_ep *ep, void *buf, size_t len, void *desc,
 ssize_t fi_shim_tinject(struct fid_ep *ep, const void *buf, size_t len,
                         fi_addr_t dest_addr, uint64_t tag);
 
+/* Epic 3 — MR / RMA / atomics surface. */
+
+/* Allocate a zeroed fi_info with all attribute sub-structs allocated,
+ * for use as fi_getinfo hints: fi_allocinfo(). */
+struct fi_info *fi_shim_allocinfo(void);
+
+/* Register exactly len bytes at buf on a domain: fi_mr_reg(). acs are
+ * the FI_READ/FI_WRITE/FI_RECV/FI_SEND/FI_REMOTE_READ/FI_REMOTE_WRITE
+ * access bits; requested_key is honored only by providers without
+ * FI_MR_PROV_KEY (fi_mr.3). */
+int fi_shim_mr_reg(struct fid_domain *domain, const void *buf, size_t len,
+                   uint64_t acs, uint64_t offset, uint64_t requested_key,
+                   uint64_t flags, struct fid_mr **mr, void *context);
+
+/* Register a memory region from an attribute struct: fi_mr_regattr().
+ * attr->mr_iov/iov_count fix the covered range (single iov for the
+ * one-buffer surface this crate wraps). */
+int fi_shim_mr_regattr(struct fid_domain *domain,
+                       const struct fi_mr_attr *attr, uint64_t flags,
+                       struct fid_mr **mr);
+
+/* Provider-local descriptor for a registered region: fi_mr_desc().
+ * Meaningful only to operations in the registering domain; the remote
+ * peer of an RMA op never uses it (it addresses the region by
+ * addr + key). */
+void *fi_shim_mr_desc(struct fid_mr *mr);
+
+/* The key a remote peer addresses this region with: fi_mr_key(). */
+uint64_t fi_shim_mr_key(struct fid_mr *mr);
+
+/* Remote write: fi_write(). Async: buf must stay valid until the send
+ * completion is read from the bound transmit CQ. addr + key address the
+ * peer's region (offset-based or virtual per the peer provider's
+ * mr_mode, see fi_mr.3 FI_MR_VIRT_ADDR). */
+ssize_t fi_shim_write(struct fid_ep *ep, const void *buf, size_t len,
+                      void *desc, fi_addr_t dest_addr, uint64_t addr,
+                      uint64_t key, void *context);
+
+/* Remote read: fi_read(). Async: the provider writes the fetched data
+ * into buf; buf must stay valid until the send completion is read from
+ * the bound transmit CQ. */
+ssize_t fi_shim_read(struct fid_ep *ep, void *buf, size_t len, void *desc,
+                     fi_addr_t src_addr, uint64_t addr, uint64_t key,
+                     void *context);
+
+/* Eager remote write (provider copies buf synchronously, no send
+ * completion): fi_inject_write(). */
+ssize_t fi_shim_inject_write(struct fid_ep *ep, const void *buf, size_t len,
+                             fi_addr_t dest_addr, uint64_t addr,
+                             uint64_t key);
+
+/* Non-fetching remote atomic: fi_atomic(). count elements of datatype
+ * are read from buf. Async. */
+ssize_t fi_shim_atomic(struct fid_ep *ep, const void *buf, size_t count,
+                       void *desc, fi_addr_t dest_addr, uint64_t addr,
+                       uint64_t key, enum fi_datatype datatype,
+                       enum fi_op op, void *context);
+
+/* Fetching remote atomic: fi_fetch_atomic(). The pre-operation value
+ * lands in result. Async. */
+ssize_t fi_shim_fetch_atomic(struct fid_ep *ep, const void *buf, size_t count,
+                             void *desc, void *result, void *result_desc,
+                             fi_addr_t dest_addr, uint64_t addr, uint64_t key,
+                             enum fi_datatype datatype, enum fi_op op,
+                             void *context);
+
+/* Comparing remote atomic: fi_compare_atomic(). The pre-operation
+ * value lands in result. Async. */
+ssize_t fi_shim_compare_atomic(struct fid_ep *ep, const void *buf,
+                               size_t count, void *desc, const void *compare,
+                               void *compare_desc, void *result,
+                               void *result_desc, fi_addr_t dest_addr,
+                               uint64_t addr, uint64_t key,
+                               enum fi_datatype datatype, enum fi_op op,
+                               void *context);
+
+/* Capability probes: fi_atomicvalid() / fi_fetch_atomicvalid() /
+ * fi_compare_atomicvalid(). Return 0 and set *count to the maximum
+ * supported element count when the datatype/op pair is supported, or a
+ * negative errno (e.g. -FI_EOPNOTSUPP) when the provider rejects the
+ * pair — a rejection here is also what the data op would return. */
+int fi_shim_atomicvalid(struct fid_ep *ep, enum fi_datatype datatype,
+                        enum fi_op op, size_t *count);
+int fi_shim_fetch_atomicvalid(struct fid_ep *ep, enum fi_datatype datatype,
+                              enum fi_op op, size_t *count);
+int fi_shim_compare_atomicvalid(struct fid_ep *ep, enum fi_datatype datatype,
+                                enum fi_op op, size_t *count);
+
 #endif /* FI_SYS_SHIM_H */

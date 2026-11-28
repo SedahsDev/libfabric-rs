@@ -22,7 +22,11 @@ Two layers, per the charter:
 | CQs: `fi_cq_open`/`fi_cq_read`/`fi_cq_readerr` (`Cq`, typed FI_CQ_FORMAT_TAGGED reader) | done |
 | Endpoints: `fi_endpoint`/`fi_ep_bind`/`fi_enable` (`Ep`, borrow-checked close order) | done |
 | Tagged messaging: `fi_tsend`/`fi_trecv`/`fi_tinject` with context correlation | done |
-| Counters, MRs, RMA, atomics (fetch/compare) | planned (v1 scope) |
+| Hinted getinfo: `FabricInfo::get_with_caps` (`fi_allocinfo` + caps hints) + `Info::caps` | done |
+| MRs: `fi_mr_reg`/`fi_mr_regattr` (`Mr`, access/key/desc accessors, borrow-checked close order) | done |
+| RMA: `fi_write`/`fi_read`/`fi_inject_write` (remote_addr + mr_key model, per-op CONTRACTs) | done |
+| Atomics: `fi_atomic`/`fi_fetch_atomic`/`fi_compare_atomic` + `fi_*_atomicvalid` (typed i64/u64 surface) | done |
+| Counters (`fi_cntr_*`) | planned (v1 scope) |
 | Scalable endpoints, shared Rx contexts, collectives | planned (v1 scope) |
 | Provider-specific `fi_ext_*` surfaces | out of v1 scope |
 

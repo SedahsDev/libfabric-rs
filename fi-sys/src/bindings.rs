@@ -4537,3 +4537,139 @@ extern "C" {
         tag: u64,
     ) -> isize;
 }
+extern "C" {
+    pub fn fi_shim_allocinfo() -> *mut fi_info;
+}
+extern "C" {
+    pub fn fi_shim_mr_reg(
+        domain: *mut fid_domain,
+        buf: *const ::std::os::raw::c_void,
+        len: usize,
+        acs: u64,
+        offset: u64,
+        requested_key: u64,
+        flags: u64,
+        mr: *mut *mut fid_mr,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_mr_regattr(
+        domain: *mut fid_domain,
+        attr: *const fi_mr_attr,
+        flags: u64,
+        mr: *mut *mut fid_mr,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_mr_desc(mr: *mut fid_mr) -> *mut ::std::os::raw::c_void;
+}
+extern "C" {
+    pub fn fi_shim_mr_key(mr: *mut fid_mr) -> u64;
+}
+extern "C" {
+    pub fn fi_shim_write(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        len: usize,
+        desc: *mut ::std::os::raw::c_void,
+        dest_addr: fi_addr_t,
+        addr: u64,
+        key: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_read(
+        ep: *mut fid_ep,
+        buf: *mut ::std::os::raw::c_void,
+        len: usize,
+        desc: *mut ::std::os::raw::c_void,
+        src_addr: fi_addr_t,
+        addr: u64,
+        key: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_inject_write(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        len: usize,
+        dest_addr: fi_addr_t,
+        addr: u64,
+        key: u64,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_atomic(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        dest_addr: fi_addr_t,
+        addr: u64,
+        key: u64,
+        datatype: fi_datatype,
+        op: fi_op,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_fetch_atomic(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        result: *mut ::std::os::raw::c_void,
+        result_desc: *mut ::std::os::raw::c_void,
+        dest_addr: fi_addr_t,
+        addr: u64,
+        key: u64,
+        datatype: fi_datatype,
+        op: fi_op,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_compare_atomic(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        compare: *const ::std::os::raw::c_void,
+        compare_desc: *mut ::std::os::raw::c_void,
+        result: *mut ::std::os::raw::c_void,
+        result_desc: *mut ::std::os::raw::c_void,
+        dest_addr: fi_addr_t,
+        addr: u64,
+        key: u64,
+        datatype: fi_datatype,
+        op: fi_op,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_atomicvalid(
+        ep: *mut fid_ep,
+        datatype: fi_datatype,
+        op: fi_op,
+        count: *mut usize,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_fetch_atomicvalid(
+        ep: *mut fid_ep,
+        datatype: fi_datatype,
+        op: fi_op,
+        count: *mut usize,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_compare_atomicvalid(
+        ep: *mut fid_ep,
+        datatype: fi_datatype,
+        op: fi_op,
+        count: *mut usize,
+    ) -> ::std::os::raw::c_int;
+}

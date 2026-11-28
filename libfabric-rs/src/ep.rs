@@ -118,6 +118,10 @@ impl<'d> Domain<'d> {
 }
 
 impl Ep<'_, '_, '_, '_> {
+    pub(crate) fn as_fid_ep(&self) -> *mut fi_sys::bindings::fid_ep {
+        self.fid
+    }
+
     /// This endpoint's raw provider address (`fi_getname`), the byte
     /// blob a peer inserts into its [`Av`] to obtain the `fi_addr_t`
     /// it sends to.
