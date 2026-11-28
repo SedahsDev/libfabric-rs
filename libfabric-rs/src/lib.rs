@@ -4,8 +4,11 @@
 //!
 //! This crate is the safe-as-possible surface over the raw `fi-sys`
 //! bindings: [`info`] (provider enumeration via `fi_getinfo`), [`fabric`]
-//! (`fi_fabric`) and [`domain`] (`fi_domain`). Later PRs add endpoints,
-//! AVs, CQs, tagged messaging, RMA and atomics per the charter's v1 scope.
+//! (`fi_fabric`), [`domain`] (`fi_domain`), [`av`] (address vectors,
+//! `fi_av_*`), [`cq`] (completion queues, `fi_cq_*`), and [`ep`]
+//! (endpoints + tagged messaging, `fi_endpoint`/`fi_ep_bind`/
+//! `fi_enable`/`fi_tsend`/`fi_trecv`/`fi_tinject`). Later PRs add RMA,
+//! atomics and more per the charter's v1 scope.
 //!
 //! # Born LLM-generated
 //!
@@ -56,14 +59,42 @@
 //! assert_sync::<Domain<'static>>();
 //! ```
 //!
+//! ```compile_fail
+//! // Av is pinned !Send: moving it to another thread via safe code
+//! // must not compile.
+//! use libfabric_rs::av::Av;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<Av<'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // Cq is pinned !Send: moving it to another thread via safe code
+//! // must not compile.
+//! use libfabric_rs::cq::Cq;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<Cq<'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // Ep is pinned !Sync: sharing it across threads via safe code
+//! // must not compile (the 'static outlives every borrow Ep holds).
+//! use libfabric_rs::ep::Ep;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<Ep<'static, 'static, 'static, 'static>>();
+//! ```
+//!
 //! # Completion semantics (honest docs, no papering over)
 //!
 //! libfabric is request/CQ-based, unlike UCX's status-return calls: data
 //! operations queue completions that the application must read from
-//! completion queues (or counters). No wrapper in this crate will hide
-//! that behind a synchronous-looking return; the CQ reading surface
-//! (later PR) will model completion reading explicitly, and every
-//! operation's docs will state its completion mechanism.
+//! completion queues (or counters). No wrapper in this crate hides
+//! that behind a synchronous-looking return. The reading surface is
+//! [`cq::Cq::read_tagged`] (one `FI_CQ_FORMAT_TAGGED` entry per call,
+//! polling) plus [`cq::Cq::readerr`] for error completions, and every
+//! operation's docs state its completion mechanism: `tsend`/`trecv`
+//! complete into the bound TX/RX CQ with the posted `context` pointer
+//! as the correlation key; `tinject` produces **no** send completion
+//! (the peer's receive completion is the only evidence).
 //!
 //! # Version
 //!
@@ -71,7 +102,10 @@
 //! version Beast and Spark run. The `fi-sys` build script rejects any
 //! other header API version at build time.
 
+pub mod av;
+pub mod cq;
 pub mod domain;
+pub mod ep;
 pub mod error;
 pub mod fabric;
 pub mod info;
@@ -79,7 +113,13 @@ pub mod info;
 #[cfg(test)]
 mod threading_assert;
 
+#[cfg(test)]
+mod testing;
+
+pub use av::{Av, AvAttr, AvType, FiAddr, FI_ADDR_NOTAVAIL, FI_ADDR_UNSPEC};
+pub use cq::{Cq, CqAttr, CqErrEntry, CqFormat, TaggedEntry};
 pub use domain::Domain;
+pub use ep::Ep;
 pub use error::Error;
 pub use fabric::Fabric;
 pub use info::{FabricInfo, Info};

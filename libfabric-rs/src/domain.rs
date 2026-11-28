@@ -60,6 +60,9 @@ impl Domain<'_> {
             fabric: PhantomData,
         })
     }
+    pub(crate) fn as_ptr(&self) -> *mut fi_sys::bindings::fid_domain {
+        self.fid
+    }
 }
 
 impl Drop for Domain<'_> {

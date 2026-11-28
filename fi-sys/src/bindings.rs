@@ -4432,3 +4432,108 @@ extern "C" {
         context: *mut ::std::os::raw::c_void,
     ) -> ::std::os::raw::c_int;
 }
+extern "C" {
+    pub fn fi_shim_av_open(
+        domain: *mut fid_domain,
+        attr: *mut fi_av_attr,
+        av: *mut *mut fid_av,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_av_insert(
+        av: *mut fid_av,
+        addr: *const ::std::os::raw::c_void,
+        count: usize,
+        fi_addr: *mut fi_addr_t,
+        flags: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_av_lookup(
+        av: *mut fid_av,
+        fi_addr: fi_addr_t,
+        addr: *mut ::std::os::raw::c_void,
+        addrlen: *mut usize,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_av_straddr(
+        av: *mut fid_av,
+        addr: *const ::std::os::raw::c_void,
+        buf: *mut ::std::os::raw::c_char,
+        len: *mut usize,
+    ) -> *const ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn fi_shim_cq_open(
+        domain: *mut fid_domain,
+        attr: *mut fi_cq_attr,
+        cq: *mut *mut fid_cq,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_cq_read(
+        cq: *mut fid_cq,
+        buf: *mut ::std::os::raw::c_void,
+        count: usize,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_cq_readerr(cq: *mut fid_cq, buf: *mut fi_cq_err_entry, flags: u64) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_endpoint(
+        domain: *mut fid_domain,
+        info: *mut fi_info,
+        ep: *mut *mut fid_ep,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_ep_bind(ep: *mut fid_ep, bfid: *mut fid, flags: u64) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_enable(ep: *mut fid_ep) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_getname(
+        fid: fid_t,
+        addr: *mut ::std::os::raw::c_void,
+        addrlen: *mut usize,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_tsend(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        len: usize,
+        desc: *mut ::std::os::raw::c_void,
+        dest_addr: fi_addr_t,
+        tag: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_trecv(
+        ep: *mut fid_ep,
+        buf: *mut ::std::os::raw::c_void,
+        len: usize,
+        desc: *mut ::std::os::raw::c_void,
+        src_addr: fi_addr_t,
+        tag: u64,
+        ignore: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_tinject(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        len: usize,
+        dest_addr: fi_addr_t,
+        tag: u64,
+    ) -> isize;
+}

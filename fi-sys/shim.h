@@ -40,4 +40,71 @@ int fi_shim_close(struct fid *fid);
 int fi_shim_domain(struct fid_fabric *fabric, struct fi_info *info,
                    struct fid_domain **domain, void *context);
 
+/* Epic 2 — AV/CQ/EP/tagged messaging surface. */
+
+/* Open an address vector on a domain: fi_av_open(). */
+int fi_shim_av_open(struct fid_domain *domain, struct fi_av_attr *attr,
+                    struct fid_av **av, void *context);
+
+/* Insert count addresses starting at addr into an AV: fi_av_insert().
+ * Returns the number of addresses actually inserted (>= 0). */
+int fi_shim_av_insert(struct fid_av *av, const void *addr, size_t count,
+                      fi_addr_t *fi_addr, uint64_t flags, void *context);
+
+/* Look up the address behind an fi_addr: fi_av_lookup(). */
+int fi_shim_av_lookup(struct fid_av *av, fi_addr_t fi_addr, void *addr,
+                      size_t *addrlen);
+
+/* Render a raw address as a printable provider-specific string:
+ * fi_av_straddr(). (libfabric has no inverse op on the AV: strings from
+ * fi_av_straddr are for display, not for fi_av_insert — insertsvc takes
+ * node/service names, a different format.) */
+const char *fi_shim_av_straddr(struct fid_av *av, const void *addr, char *buf,
+                               size_t *len);
+
+/* Open a completion queue on a domain: fi_cq_open(). */
+int fi_shim_cq_open(struct fid_domain *domain, struct fi_cq_attr *attr,
+                    struct fid_cq **cq, void *context);
+
+/* Read up to count completion entries into buf: fi_cq_read().
+ * Returns the number of entries read, -FI_EAGAIN if none, -FI_EAVAIL if
+ * an error completion is queued (drain it with fi_shim_cq_readerr). */
+ssize_t fi_shim_cq_read(struct fid_cq *cq, void *buf, size_t count);
+
+/* Read the pending error completion: fi_cq_readerr(). */
+ssize_t fi_shim_cq_readerr(struct fid_cq *cq, struct fi_cq_err_entry *buf,
+                           uint64_t flags);
+
+/* Allocate an endpoint on a domain from a fi_info hint: fi_endpoint(). */
+int fi_shim_endpoint(struct fid_domain *domain, struct fi_info *info,
+                     struct fid_ep **ep, void *context);
+
+/* Bind a resource (AV, CQ, ...) to an endpoint: fi_ep_bind(). */
+int fi_shim_ep_bind(struct fid_ep *ep, struct fid *bfid, uint64_t flags);
+
+/* Enable an endpoint for data transfers: fi_enable(). */
+int fi_shim_enable(struct fid_ep *ep);
+
+/* Query the raw provider address assigned to a fid (an endpoint):
+ * fi_getname(). addr/addrlen follow the length-query pattern: a NULL
+ * addr returns the required length through addrlen. */
+int fi_shim_getname(fid_t fid, void *addr, size_t *addrlen);
+
+/* Tagged send: fi_tsend(). Async: buf must stay valid until the send
+ * completion is read from the bound transmit CQ. */
+ssize_t fi_shim_tsend(struct fid_ep *ep, const void *buf, size_t len,
+                      void *desc, fi_addr_t dest_addr, uint64_t tag,
+                      void *context);
+
+/* Tagged receive: fi_trecv(). Async: buf must stay valid until the recv
+ * completion is read from the bound receive CQ. */
+ssize_t fi_shim_trecv(struct fid_ep *ep, void *buf, size_t len, void *desc,
+                      fi_addr_t src_addr, uint64_t tag, uint64_t ignore,
+                      void *context);
+
+/* Eager tagged send (provider copies buf synchronously, no send
+ * completion): fi_tinject(). */
+ssize_t fi_shim_tinject(struct fid_ep *ep, const void *buf, size_t len,
+                        fi_addr_t dest_addr, uint64_t tag);
+
 #endif /* FI_SYS_SHIM_H */
