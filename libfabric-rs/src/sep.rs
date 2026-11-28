@@ -371,6 +371,13 @@ pub fn rx_addr(fi_addr: FiAddr, rx_index: u32, rx_ctx_bits: u32) -> FiAddr {
         (rx_index as u64) < (1u64 << rx_ctx_bits),
         "rx_index {rx_index} does not fit in {rx_ctx_bits} rx_ctx_bits"
     );
+    // The shim takes `int` (the inline's parameter): an index above
+    // i32::MAX would sign-extend inside the cast and corrupt the
+    // high bits the address shares with the index.
+    assert!(
+        rx_index <= i32::MAX as u32,
+        "rx_index {rx_index} above i32::MAX: the shim's int parameter sign-extends"
+    );
     // SAFETY: pure address arithmetic on values the asserts above
     // proved in-range (shift 1..=63 on a fitting index); no handles.
     unsafe { fi_sys::bindings::fi_shim_rx_addr(fi_addr, rx_index as i32, rx_ctx_bits as i32) }

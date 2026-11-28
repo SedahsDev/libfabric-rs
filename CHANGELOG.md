@@ -396,10 +396,12 @@
   srx is internal to the core provider); `tcp` — opens, but the
   RDM-ep bind is refused `-FI_EINVAL` (xnet RDM eps are internally
   srx-backed; the app srx is for FI_EP_MSG eps, which need the
-  EQ/CM surface this crate has not wrapped); `shm` — **crashes on
-  the application path** (FI_PEER-only implementation dereferences
-  the caller's context; a wrapper cannot guard it — documented, and
-  the tests skip shm by name with a printed diagnostic).
+  EQ/CM surface this crate has not wrapped); `shm` — returns
+  `-FI_EINVAL` at open on the `rx_attr` path (FI_PEER-only
+  implementation; an error the caller handles, and the test asserts
+  it by name). NULL `attr` is the segfault (probed: tcp and shm,
+  exit 139) — which is why `Domain::srx_context` forwards the
+  info's non-NULL `rx_attr`.
 
 - **`sep`: scalable endpoints.** `ScalableEp<'d,'av>`
   (`Domain::scalable_ep` — the context counts are written into a
@@ -432,8 +434,8 @@
   provider that opens a counter),
   `srx_provider_matrix_matches_probe` (asserts the probed matrix
   per provider NAME — sockets opens+binds, tcp opens+refuses-EINVAL,
-  rxm ENOSYS; shm skipped loudly because the probe says the call
-  CRASHES there; at least one leg must run),
+  rxm ENOSYS, shm returns `-FI_EINVAL` at open — every leg asserted
+  by name, no skips; at least one leg must run),
   `sep_provider_matrix_and_lifecycle` (ENOSYS asserted per name;
   on sockets: two SEPs, tx ctx 0 → rx ctx 1 via
   `rx_addr(base, 1, 1)`, tagged exchange with the completion read
