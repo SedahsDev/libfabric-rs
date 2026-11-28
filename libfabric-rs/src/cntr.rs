@@ -23,10 +23,14 @@
 //! exposed yet: this crate's RMA surface is initiator-only.
 //!
 //! One counter may be bound to **multiple** endpoints (the credit /
-//! responder-counting pattern fi_cntr(3) names) — the multi-process
-//! test binds one RX counter to two endpoints and one TX counter to
-//! both, and that sharing is exercised there, probed on `sockets`,
-//! `tcp`, `tcp;ofi_rxm` and `shm` (1.22.0 on Beast).
+//! responder-counting pattern fi_cntr(3) names). That sharing — one RX
+//! counter bound to two endpoints, one TX counter to both — is
+//! exercised by the committed C probe (`probes/epic4_probe.c`,
+//! PROBE_SRX_MODE=cntrep and the default srx path), probed on
+//! `sockets`, `tcp`, `tcp;ofi_rxm` and `shm` (1.22.0 on Beast); the
+//! Rust multi-process test (`tests/cntr_srx_ping.rs`) uses
+//! PER-ENDPOINT counter pairs so it observes which endpoint
+//! received, and is not the witness for the sharing pattern.
 
 use crate::domain::Domain;
 use crate::error::{check, Error};
