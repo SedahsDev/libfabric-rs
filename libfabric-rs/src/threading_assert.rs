@@ -1,0 +1,29 @@
+// (C) Copyright 2026 SedahsDev / libfabric-rs contributors.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Compile-time threading pins for the object handles.
+//!
+//! The charter (architecture principle 2) pins every object handle
+//! `!Send + !Sync` unless a wrapper can honestly state the promise it
+//! keeps: libfabric's FI_THREAD_* models are *application contracts*
+//! (which threads may call what, and how calls are serialized), not
+//! properties a raw wrapper can vouch for — the same lesson as ucx-rs
+//! #235/#48. The negative matrix below is a unit test; the compile_fail
+//! doctests in `src/lib.rs` are the same pins executable from the docs.
+//! When a justified wrapper arrives (e.g. an FI_THREAD_SAFE-domain
+//! handle, the `MtWorker` pattern), it gets a positive `assert_impl_all`
+//! entry HERE together with the SAFETY docs that state why.
+
+#[cfg(test)]
+mod asserts {
+    use static_assertions::{assert_impl_all, assert_not_impl_any};
+
+    // Object handles: no FI_THREAD_* promise is made, so nothing moves
+    // or shares through safe code.
+    assert_not_impl_any!(crate::fabric::Fabric: Send, Sync);
+    assert_not_impl_any!(crate::domain::Domain<'static>: Send, Sync);
+    assert_not_impl_any!(crate::info::FabricInfo: Send, Sync);
+    assert_not_impl_any!(crate::info::Info<'static>: Send, Sync);
+
+    // Error is a plain negative-errno value: thread-safe by construction.
+    assert_impl_all!(crate::error::Error: Send, Sync);
+}
