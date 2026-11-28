@@ -9,7 +9,7 @@ use crate::ep::Ep;
 use crate::error::{check, Error};
 use std::os::raw::c_void;
 
-impl Ep<'_, '_, '_, '_, '_, '_> {
+impl Ep<'_, '_, '_, '_, '_, '_, '_> {
     /// Remote write (`fi_write`, desc = NULL): copy `buf.len()` bytes
     /// from this endpoint into the peer `dest`'s memory region, at
     /// `remote_addr` within the region registered with `mr_key`.

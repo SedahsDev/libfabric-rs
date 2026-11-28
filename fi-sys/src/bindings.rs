@@ -4741,3 +4741,214 @@ extern "C" {
         rx_ctx_bits: ::std::os::raw::c_int,
     ) -> fi_addr_t;
 }
+extern "C" {
+    pub fn fi_shim_query_collective(
+        domain: *mut fid_domain,
+        coll: fi_collective_op,
+        attr: *mut fi_collective_attr,
+        flags: u64,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_av_set(
+        av: *mut fid_av,
+        attr: *mut fi_av_set_attr,
+        set: *mut *mut fid_av_set,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_av_set_insert(set: *mut fid_av_set, addr: fi_addr_t) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_av_set_remove(set: *mut fid_av_set, addr: fi_addr_t) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_av_set_union(
+        dst: *mut fid_av_set,
+        src: *const fid_av_set,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_av_set_intersect(
+        dst: *mut fid_av_set,
+        src: *const fid_av_set,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_av_set_diff(
+        dst: *mut fid_av_set,
+        src: *const fid_av_set,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_av_set_addr(
+        set: *mut fid_av_set,
+        coll_addr: *mut fi_addr_t,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_join_collective(
+        ep: *mut fid_ep,
+        coll_addr: fi_addr_t,
+        set: *const fid_av_set,
+        flags: u64,
+        mc: *mut *mut fid_mc,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_mc_addr(mc: *mut fid_mc) -> fi_addr_t;
+}
+extern "C" {
+    pub fn fi_shim_eq_open(
+        fabric: *mut fid_fabric,
+        attr: *mut fi_eq_attr,
+        eq: *mut *mut fid_eq,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_eq_read(
+        eq: *mut fid_eq,
+        event: *mut u32,
+        buf: *mut ::std::os::raw::c_void,
+        len: usize,
+        flags: u64,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_eq_readerr(eq: *mut fid_eq, buf: *mut fi_eq_err_entry, flags: u64) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_barrier(
+        ep: *mut fid_ep,
+        coll_addr: fi_addr_t,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_barrier2(
+        ep: *mut fid_ep,
+        coll_addr: fi_addr_t,
+        flags: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_broadcast(
+        ep: *mut fid_ep,
+        buf: *mut ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        coll_addr: fi_addr_t,
+        root_addr: fi_addr_t,
+        datatype: fi_datatype,
+        flags: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_alltoall(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        result: *mut ::std::os::raw::c_void,
+        result_desc: *mut ::std::os::raw::c_void,
+        coll_addr: fi_addr_t,
+        datatype: fi_datatype,
+        flags: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_allreduce(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        result: *mut ::std::os::raw::c_void,
+        result_desc: *mut ::std::os::raw::c_void,
+        coll_addr: fi_addr_t,
+        datatype: fi_datatype,
+        op: fi_op,
+        flags: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_allgather(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        result: *mut ::std::os::raw::c_void,
+        result_desc: *mut ::std::os::raw::c_void,
+        coll_addr: fi_addr_t,
+        datatype: fi_datatype,
+        flags: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_reduce_scatter(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        result: *mut ::std::os::raw::c_void,
+        result_desc: *mut ::std::os::raw::c_void,
+        coll_addr: fi_addr_t,
+        datatype: fi_datatype,
+        op: fi_op,
+        flags: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_reduce(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        result: *mut ::std::os::raw::c_void,
+        result_desc: *mut ::std::os::raw::c_void,
+        coll_addr: fi_addr_t,
+        root_addr: fi_addr_t,
+        datatype: fi_datatype,
+        op: fi_op,
+        flags: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_scatter(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        result: *mut ::std::os::raw::c_void,
+        result_desc: *mut ::std::os::raw::c_void,
+        coll_addr: fi_addr_t,
+        root_addr: fi_addr_t,
+        datatype: fi_datatype,
+        flags: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
+extern "C" {
+    pub fn fi_shim_gather(
+        ep: *mut fid_ep,
+        buf: *const ::std::os::raw::c_void,
+        count: usize,
+        desc: *mut ::std::os::raw::c_void,
+        result: *mut ::std::os::raw::c_void,
+        result_desc: *mut ::std::os::raw::c_void,
+        coll_addr: fi_addr_t,
+        root_addr: fi_addr_t,
+        datatype: fi_datatype,
+        flags: u64,
+        context: *mut ::std::os::raw::c_void,
+    ) -> isize;
+}
