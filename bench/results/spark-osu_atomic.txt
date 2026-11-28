@@ -1,4 +1,4 @@
-# target cell after 10240 +1 adds: 10240 — verified exact
 # lfrs-bench osu_atomic — provider tcp;ofi_rxm, 2 PEs self-spawned, 1 warmup window, 10240 adds (i64 FI_SUM +1) in 64-post windows
-# aggregate 0.18947107041348177 ops/us over 0.054 s; window-rate distribution over all 160 windows
-# ops/us: median 0.191  p10 0.181  p25 0.184  p75 0.197  p90 0.201  min 0.143  max 0.209
+# target cell after 10240 +1 adds: 10240 — verified exact
+# aggregate 0.18549092855164773 ops/us over 0.055 s; window-rate distribution over all 160 windows
+# ops/us: median 0.187  p10 0.178  p25 0.182  p75 0.191  p90 0.196  min 0.145  max 0.209

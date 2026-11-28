@@ -20,8 +20,7 @@
 
 use bench::{provider, raw_stderr, raw_stdout, spawn_pair, summarize, Fail, MrWire};
 use libfabric_rs::{
-    Av, AvAttr, Cq, CqAttr, CqFormat, Domain, Error, Fabric, FabricInfo, MrAccess, MrAttr,
-    FI_ADDR_UNSPEC,
+    Av, AvAttr, Cq, CqAttr, CqFormat, Domain, Fabric, FabricInfo, MrAccess, MrAttr, FI_ADDR_UNSPEC,
 };
 use std::os::raw::c_void;
 use std::process::exit;
@@ -170,23 +169,38 @@ fn pe_main(role: u32) -> Result<(), Fail> {
         let n = msg_count(size as u64);
         let w = window(size as u64);
         let pattern = 0xB0 | (si as u8 & 0x0F);
+        // Warmup paints the bit-flipped pattern so the post-stream
+        // byte check proves the TIMED peer writes (a dropped timed
+        // write leaves `!pattern` or 0 in the slot and fails the
+        // check, instead of hiding under warmup's own pattern — the
+        // `osu_atomic` scratch-cell lesson, applied to the streams).
         for byte in send_buf.iter_mut() {
-            *byte = pattern;
+            *byte = !pattern;
         }
 
-        let post_one = |idx: u64| -> Result<(), Error> {
+        // Warmup: one window posted and completed, discarded — into
+        // the same slots, but painted `!pattern` so it cannot
+        // satisfy the byte check on its own.
+        bench::stream_windows("fi_write warmup", w, w, &tx, &rx, |idx| {
             let offset = (idx % SLOTS) as usize * size;
             // SAFETY: send_buf stays valid and untouched until the
             // window's completions are read (the fi_write contract).
             unsafe { ep.write(&send_buf[..size], dest, offset as u64, peer_key, op_ctx_ptr) }
-        };
+        })?;
 
-        // Warmup: one window posted and completed, discarded.
-        bench::stream_windows("fi_write warmup", w, w, &tx, &rx, post_one)?;
+        // Repaint the sender's pattern, then time the stream.
+        for byte in send_buf.iter_mut() {
+            *byte = pattern;
+        }
 
         // Timed stream: both sides post the identical window schedule.
         let t0 = Instant::now();
-        let samples = bench::stream_windows("fi_write", n, w, &tx, &rx, post_one)?;
+        let samples = bench::stream_windows("fi_write", n, w, &tx, &rx, |idx| {
+            let offset = (idx % SLOTS) as usize * size;
+            // SAFETY: send_buf stays valid and untouched until the
+            // window's completions are read (the fi_write contract).
+            unsafe { ep.write(&send_buf[..size], dest, offset as u64, peer_key, op_ctx_ptr) }
+        })?;
         let elapsed = t0.elapsed().as_secs_f64();
         let win_mb_s: Vec<f64> = samples
             .iter()
@@ -197,8 +211,12 @@ fn pe_main(role: u32) -> Result<(), Fail> {
         // End the size (SYMMETRIC — no role split, so the sequence
         // must be wait-free for both sides at once):
         // 1. post the ack recv (before anything can ack me),
-        // 2. send my flush (ordered after my writes on the same
-        //    connection, so the peer may start verifying),
+        // 2. send my flush — the peer may start verifying once it
+        //    lands; its landing after MY writes is a PROVIDER
+        //    OBSERVATION (rxm runs both through one ordered tcp
+        //    msg_ep), not an fi_info WAW promise (the hinted record's
+        //    max_order_waw_size is 0, the `rma_amo_ping` lesson); the
+        //    byte check below is what catches a mis-order,
         // 3. post my flush recv, poll it, verify my target,
         // 4. send my ack — WITHOUT waiting for the peer's ack first
         //    (a symmetric wait-for-ack-before-ack deadlocks),
@@ -233,9 +251,10 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             )?;
         }
 
-        // The peer's flush lands only after ITS stream, and
-        // per-connection message order puts it before its ack —
-        // assert the tags so a mis-order fails loudly, not silently.
+        // The peer's flush lands after ITS stream and before its ack
+        // on this provider (the same ordered-msg_ep observation as
+        // step 2) — assert the tags so a mis-order fails loudly, not
+        // silently.
         let entry = bench::poll_read(&rx, "flush recv completion")?;
         assert_eq!(entry.op_context, io_ctx_ptr, "flush recv context");
         assert_eq!(entry.tag, T_FLUSH, "first recv must be the flush");
@@ -252,8 +271,9 @@ fn pe_main(role: u32) -> Result<(), Fail> {
 
         // Send my ack (carrying my elapsed ns). TWO send completions
         // are now outstanding on my TX CQ — the flush (posted before
-        // my verification, step 2) and this ack — in per-connection
-        // post order: flush first, ack second. Both are consumed.
+        // my verification, step 2) and this ack. Both are consumed;
+        // they surface in post order on this provider, and the
+        // asserts below correlate by context, not by order.
         unsafe {
             bench::post_retry(
                 "tsend(ack)",

@@ -10,9 +10,21 @@
 //! 64 completion reads — the honest pipelined completion model under
 //! `FI_PROGRESS_MANUAL`; per-op completion waits would measure the
 //! CQ read, not the provider, and the window model states that cost
-//! in `BENCHES.md`). One flush exchange ends the run: PE0 reads its
-//! cell (read_volatile — peer-written memory) and asserts the exact
-//! sum 10 240, so the rate counts only ops that actually landed.
+//! in `BENCHES.md`). One done exchange ends the run: PE1 ships its
+//! measured record (aggregate + window distribution) to PE0, and PE0
+//! reads its cell (`read_volatile` — peer-written memory) and asserts
+//! the exact sum 10 240, so the rate counts only ops that actually
+//! landed. The done message landing after all of PE1's adds is a
+//! provider observation — rxm runs atomics and the tagged send
+//! through one ordered tcp msg_ep — not an fi_info WAW promise (the
+//! hinted record's `max_order_waw_size` is 0); the exact-sum assert
+//! is what catches a mis-order.
+//!
+//! **One PE owns the result record.** PE0 — the verifying PE — prints
+//! the whole `.txt`: two PEs writing unsynced stdout interleaved
+//! their lines between runs (observed on both arches), so PE1 ships
+//! its numbers inside the done message and never writes the record
+//! itself.
 //!
 //! Reported rate = ops / timed stream (aggregate ops/us) plus the
 //! per-window op rate distribution over ALL 160 windows. No CPU
@@ -39,6 +51,58 @@ const OPS: u64 = 10_240;
 const WINDOW: u64 = 64;
 /// Each add adds this to the cell.
 const ADDEND: i64 = 1;
+
+/// PE1's measured record, shipped to PE0 inside the done message so
+/// the VERIFYING PE owns the whole result `.txt` — two PEs writing
+/// unsynced stdout interleaved their lines between runs, so the
+/// verifier is the record's only writer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RecordWire {
+    aggregate: f64,
+    elapsed_s: f64,
+    windows: u64,
+    median: f64,
+    p10: f64,
+    p25: f64,
+    p75: f64,
+    p90: f64,
+    min: f64,
+    max: f64,
+}
+
+/// Plain f64/u64 fields, no padding: the wire image is exactly
+/// 80 bytes on both arches (both PEs run this same binary).
+const _: () = assert!(std::mem::size_of::<RecordWire>() == 80);
+
+impl RecordWire {
+    /// Serialize `self` into 80 wire bytes (plain byte copy — both
+    /// bench PEs run the same binary, so layout and endianness are
+    /// identical by construction; the wire format is fixed-size
+    /// bytes either way).
+    fn to_bytes(self) -> [u8; 80] {
+        let mut out = [0u8; 80];
+        // SAFETY: RecordWire is repr(C), 80 bytes of plain f64/u64
+        // (the const assert above); copying its byte image into a
+        // same-size local array touches no invalid memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &self as *const RecordWire as *const u8,
+                out.as_mut_ptr(),
+                80,
+            );
+        }
+        out
+    }
+
+    /// Read `self` back from 80 wire bytes (`to_bytes`'s inverse).
+    fn from_bytes(bytes: &[u8; 80]) -> RecordWire {
+        // SAFETY: the array is 80 readable bytes; reading a
+        // repr(C) plain-f64 struct from its exact-size byte image
+        // is the inverse of `to_bytes`. unaligned-safe read.
+        unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const RecordWire) }
+    }
+}
 
 fn main() {
     match std::env::var(ROLE_ENV) {
@@ -135,6 +199,7 @@ fn pe_main(role: u32) -> Result<(), Fail> {
     let io_ctx_ptr = &mut io_ctx as *mut u64 as *mut c_void;
 
     let mut final_cell: Option<i64> = None;
+    let mut record: Option<RecordWire> = None;
 
     match role {
         0 => {
@@ -146,7 +211,9 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             // SAFETY: one live PE stack, dest names the peer.
             unsafe { bench::send_mr_wire(&ep, &tx, &rx, dest, T_KEY, wire)? };
 
-            let mut done_buf = [0u8; 8];
+            // The done message carries PE1's measured record: PE0 —
+            // the verifying PE — is the result .txt's ONLY writer.
+            let mut done_buf = [0u8; 80];
             // SAFETY: done_buf stays valid until the recv completion
             // is read (the trecv contract).
             unsafe {
@@ -160,9 +227,19 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             let entry = bench::poll_read(&rx, "PE0 RX: done recv completion")?;
             assert_eq!(entry.op_context, io_ctx_ptr, "done recv context");
             assert_eq!(entry.tag, T_DONE, "done recv tag");
+            assert_eq!(entry.len, 80, "done record wire length");
+            record = Some(RecordWire::from_bytes(&done_buf));
 
+            // The done landing after ALL of PE1's adds (PE1 consumed
+            // every window completion before posting it) is a
+            // provider observation — rxm runs the atomics and the
+            // tagged send through one ordered tcp msg_ep — not an
+            // fi_info WAW promise (the hinted record's
+            // max_order_waw_size is 0, the `rma_amo_ping` lesson).
+            // The exact-sum assert below is what catches a mis-order.
+            //
             // The MR CONTRACT read: peer-written memory, FFI clobber.
-            // SAFETY: cell 0 of a 1-cell array, read as the i64 the
+            // SAFETY: cell 0 of the 2-cell array, read as the i64 the
             // atomics target (same 8 bytes).
             let cell = unsafe { std::ptr::read_volatile(target.as_ptr() as *const i64) };
             final_cell = Some(cell);
@@ -208,11 +285,24 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             let s = summarize(&ops_us);
             let agg = OPS as f64 / elapsed / 1.0e6;
 
-            // Done exchange: PE0 verifies the exact sum before the
-            // pair exits.
+            // Done exchange: PE1 ships its measured record; PE0
+            // verifies the exact sum and prints the whole result
+            // (one .txt writer — see the module docs).
+            let done_buf = RecordWire {
+                aggregate: agg,
+                elapsed_s: elapsed,
+                windows: s.n as u64,
+                median: s.median,
+                p10: s.p10,
+                p25: s.p25,
+                p75: s.p75,
+                p90: s.p90,
+                min: s.min,
+                max: s.max,
+            }
+            .to_bytes();
             // SAFETY: done_buf stays valid until the send completion
             // is read (the tsend contract).
-            let done_buf = *b"D";
             unsafe {
                 bench::post_retry(
                     "PE1 tsend(done)",
@@ -223,29 +313,31 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             }
             let entry = bench::poll_read(&tx, "PE1 TX: done send completion")?;
             assert_eq!(entry.op_context, io_ctx_ptr, "done send context");
-
-            raw_stdout(&format!(
-                "# lfrs-bench osu_atomic — provider {}, 2 PEs self-spawned, \
-                 1 warmup window, {OPS} adds (i64 FI_SUM +{ADDEND}) in {WINDOW}-post windows\n",
-                provider()
-            ));
-            raw_stdout(&format!(
-                "# aggregate {} ops/us over {:.3} s; window-rate distribution over all {} windows\n",
-                agg, elapsed, s.n
-            ));
-            raw_stdout(&format!(
-                "# ops/us: median {:.3}  p10 {:.3}  p25 {:.3}  p75 {:.3}  p90 {:.3}  \
-                 min {:.3}  max {:.3}\n",
-                s.median, s.p10, s.p25, s.p75, s.p90, s.min, s.max
-            ));
         }
         r => panic!("role must be 0 or 1, got {r}"),
     }
 
-    if let Some(cell) = final_cell {
+    // PE0 owns the result record: verify first, then print the whole
+    // .txt from ONE process — no second stdout writer exists to
+    // interleave with (the pre-fix race).
+    if let (Some(cell), Some(rec)) = (final_cell, record) {
         assert_eq!(cell, OPS as i64, "target cell must equal exactly OPS adds");
         raw_stdout(&format!(
+            "# lfrs-bench osu_atomic — provider {}, 2 PEs self-spawned, \
+             1 warmup window, {OPS} adds (i64 FI_SUM +{ADDEND}) in {WINDOW}-post windows\n",
+            provider()
+        ));
+        raw_stdout(&format!(
             "# target cell after {OPS} +{ADDEND} adds: {cell} — verified exact\n"
+        ));
+        raw_stdout(&format!(
+            "# aggregate {} ops/us over {:.3} s; window-rate distribution over all {} windows\n",
+            rec.aggregate, rec.elapsed_s, rec.windows
+        ));
+        raw_stdout(&format!(
+            "# ops/us: median {:.3}  p10 {:.3}  p25 {:.3}  p75 {:.3}  p90 {:.3}  \
+             min {:.3}  max {:.3}\n",
+            rec.median, rec.p10, rec.p25, rec.p75, rec.p90, rec.min, rec.max
         ));
     }
 
