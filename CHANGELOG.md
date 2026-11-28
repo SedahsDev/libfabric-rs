@@ -333,3 +333,160 @@
   this. `FabricInfo::get_with_caps` (plus the `fi_shim_allocinfo`
   shim) is the fix — the test builds its endpoint from the
   caps-advertised record and asserts it.
+
+## v0.1.0-dev — Epic 4 PR: completion counters, shared Rx contexts, scalable endpoints
+
+### Added
+
+- **`fi-sys` shim growth (Epic 4 set, nothing speculative).** New
+  extern wrappers for the static-inline dispatchers this PR wraps:
+  `fi_shim_cntr_open` (domain->ops->cntr_open), the five counter
+  value ops `fi_shim_cntr_read`/`readerr`/`add`/`set`/`wait` (all
+  inline `cntr->ops` dispatches in 1.22), `fi_shim_srx_context`
+  (domain->ops->srx_ctx), `fi_shim_scalable_ep`
+  (domain->ops->scalable_ep), `fi_shim_tx_context`/`rx_context`
+  (ep->ops->tx_ctx/rx_ctx), and `fi_shim_rx_addr` (the inline
+  receive-context address arithmetic; 1.22 headers have NO
+  `fi_tx_addr` — transmit contexts share the SEP's base address).
+  The committed bindings were regenerated via
+  `FI_GENERATE_BINDINGS=1` and copied back: the diff is exactly the
+  11 new extern declarations, zero churn elsewhere.
+
+- **`cntr`: completion counters.** `Cntr<'d>`
+  (`Domain::cntr_open` via `fi_cntr_open` — 1.22 has NO
+  endpoint-scoped counter open; ep association happens by BINDING, a
+  `domain->ops` entry point only), `CntrEvents`/`CntrWait`
+  (FI_CNTR_EVENTS_COMP/BYTES; FI_WAIT_UNSPEC/NONE/YIELD only —
+  FD/MUTEX_COND/SET need the un-wrapped `fi_control` `FI_GETWAIT`
+  surface), and the ops with the semantics the probe verified on
+  1.22.0 sockets/tcp/tcp;ofi_rxm/shm: `add` accumulates, `set` moves
+  the value (the fi_cntr(3) NOTES lost-update caveat documented),
+  `read`/`readerr` poll the two counts (success + errors — a counter
+  is really two values), `wait(threshold, timeout_ms)` returns 0 only
+  at `read() >= threshold` and `-FI_ETIMEDOUT` (-110, probed)
+  otherwise, negative timeout = forever. Counters are the
+  light-weight completion mechanism next to the CQ: they carry no
+  payload/tag/context — the multi-process test uses them as the
+  *progress* signal and the CQ only for payload verification. One
+  counter binds to MANY endpoints (the credit pattern; probed).
+
+- **`Ep` bind lifecycle extended: counters and shared Rx.** `Ep`
+  gained two lifetime parameters (`'c` for the bound counter pair,
+  `'sr` for the bound srx), with the bind-before-`fi_enable`
+  lifecycle the CQ path uses: `Domain::endpoint_cntr` (TX counter
+  `FI_SEND`, RX counter `FI_RECV`), `Domain::endpoint_srx` (srx,
+  flags 0), `Domain::endpoint_cntr_srx` (both — 8 args, allowed:
+  each is one bound resource, the `fi_ep_bind` list stated
+  explicitly). No handle leaks on partial bring-up (the shared
+  bind/enable tail closes the half-built ep on any failure).
+
+- **`srx`: shared receive contexts.** `Srx<'d>`
+  (`Domain::srx_context`, configured by the info record's rx_attr —
+  the fabtests pattern; probed: a NULL attr SEGFAULTS inside
+  `xnet_srx_context`, it is not optional) with `Srx::trecv` posting
+  to the shared queue. The multi-endpoint RX dispatch contract is
+  documented honestly from fi_endpoint(3) + probe: buffers posted to
+  the srx may be consumed by a message arriving on ANY bound
+  endpoint (first match wins), completions land in the receiving
+  ENDPOINT's RX CQ (an srx has no CQ), srx-sharing endpoints must
+  share their AV. **Provider matrix (all probed on 1.22.0/Beast,
+  re-runnable via `probes/epic4_probe.c`, committed with this PR):** `sockets` — opens,
+  binds to RDM eps, real data path; `tcp;ofi_rxm` —
+  `-FI_ENOSYS` at open (rxm installs `fi_no_srx_context`; its own
+  srx is internal to the core provider); `tcp` — opens, but the
+  RDM-ep bind is refused `-FI_EINVAL` (xnet RDM eps are internally
+  srx-backed; the app srx is for FI_EP_MSG eps, which need the
+  EQ/CM surface this crate has not wrapped); `shm` — returns
+  `-FI_EINVAL` at open on the `rx_attr` path (FI_PEER-only
+  implementation; an error the caller handles, and the test asserts
+  it by name). NULL `attr` is the segfault (probed: tcp and shm,
+  exit 139) — which is why `Domain::srx_context` forwards the
+  info's non-NULL `rx_attr`.
+
+- **`sep`: scalable endpoints.** `ScalableEp<'d,'av>`
+  (`Domain::scalable_ep` — the context counts are written into a
+  private `fi_dupinfo` copy, the caller's Info node is never
+  mutated; AV bound with `fi_scalable_ep_bind` flags 0),
+  `ScalableEp::tx_context`/`rx_context` (retrieve, CQ-bind
+  FI_TRANSMIT/FI_RECV, enable — the full per-context lifecycle in
+  one call, so no half-built context escapes), `ScalableEp::enable`
+  (after all contexts, the fabtests order), `ScalableEp::getname`
+  (the single transport address, valid after enable),
+  `SepTx::tsend`/`SepRx::trecv` (the SEP itself carries no data
+  ops, fi_endpoint(3)), and `sep::rx_addr` (fi_rx_addr: rx index in
+  the AV's `rx_ctx_bits` HIGH bits; assert-checked to fit).
+  **Provider matrix (probed):** `sockets` — works end to end
+  (contexts, addressing, tagged exchange through the addressed
+  receive context; unit-tested); `tcp`, `tcp;ofi_rxm`, `shm` —
+  `-FI_ENOSYS` (`fi_no_scalable_ep` in all three 1.22.0 sources).
+  The SEP threading doc states the honest position: a SEP is the
+  multi-thread surface, but which thread touches which context is
+  the application's FI_THREAD_* contract, so the handles stay
+  pinned `!Send + !Sync` (an `MtWorker`-style per-model wrapper is
+  future work with its own audited promise).
+
+- **`Info::ep_type`** (the record's `fi_info.ep_attr.type`) — the
+  srx/sep matrix tests select RDM records with it (MSG records need
+  the EQ/CM surface; skipping them is printed, not silent).
+
+- **Tests.** Unit: `cntr_add_set_read_wait_roundtrip` (add/set/read/
+  readerr/wait-threshold/`-FI_ETIMEDOUT` semantics on the first
+  provider that opens a counter),
+  `srx_provider_matrix_matches_probe` (asserts the probed matrix
+  per provider NAME — sockets opens+binds, tcp opens+refuses-EINVAL,
+  rxm ENOSYS, shm returns `-FI_EINVAL` at open — every leg asserted
+  by name, no skips; at least one leg must run),
+  `sep_provider_matrix_and_lifecycle` (ENOSYS asserted per name;
+  on sockets: two SEPs, tx ctx 0 → rx ctx 1 via
+  `rx_addr(base, 1, 1)`, tagged exchange with the completion read
+  from the ADDRESSED context's CQ — the steering a SEP exists
+  for). Multi-process (`tests/cntr_srx_ping.rs`, forced
+  `FI_PROVIDER=sockets`, the only probed working srx; loud skip if
+  absent): 2 PEs, N=8 messages. PE1: one endpoint via
+  `endpoint_cntr`, sends to PE0's TWO endpoints (alternating),
+  TX counter reaching N is the only send-completion signal, RX
+  counter reaching N the only receive signal. PE0: TWO endpoints
+  sharing ONE srx (`endpoint_cntr_srx`) but with PER-ENDPOINT
+  TX/RX CQ pairs and TX/RX counter pairs — fi_cq_tagged_entry has
+  no endpoint id, so a shared CQ or counter would prove only "N
+  completions somewhere"; the per-endpoint counters reaching N/2
+  each, and the per-endpoint CQ drains observing even-index pings
+  in rx_a and odd-index in rx_b, PROVE the multi-ep RX dispatch
+  (the first draft shared one CQ/counter pair and over-claimed;
+  the gate review corrected the test to observe per endpoint).
+  Replies alternate endpoints and each per-endpoint TX counter
+  reaches N/2. Progress is counter-driven ONLY (poll_cntr =
+  `fi_cntr_read` + 1ms `fi_cntr_wait`); CQs are drained after the
+  counters fired, purely to verify payloads (the tag SET, not the
+  order — in-flight messages complete in any order). readerr==0
+  asserted on every counter before success is declared.
+
+### Honest provider limitations found by probing
+
+(`probes/epic4_probe.c` is committed with this PR — standalone gcc,
+header comment has the build/run line; the reviewer is expected to
+re-probe every cell)
+
+- `fi_srx_context` on `tcp;ofi_rxm` is `-FI_ENOSYS`: rxm has no
+  application-facing shared Rx context (the internal one rxm uses
+  lives in the core provider). The initial epic assumption "shared
+  Rx contexts ARE supported by rxm" was WRONG for the 1.22.0
+  application surface and is corrected here.
+- `shm`'s `smr_srx_context` serves only `FI_PEER` srx: with the
+  info's `rx_attr` (no `FI_PEER` in op_flags) it returns `-FI_EINVAL`
+  — an error, not a fault, and the tests ASSERT it (the first draft
+  of this entry claimed the rx_attr path segfaults and skipped shm;
+  the gate reviewer's re-probe of the same committed probe corrected
+  it). NULL `attr` DOES segfault on shm and tcp (`attr->op_flags`
+  dereference, probed: exit 139), which is why `Domain::srx_context`
+  forwards the info's non-NULL `rx_attr` and never NULL.
+- `tcp`'s RDM endpoints are always internally srx-backed; binding an
+  app srx to one is `-FI_EINVAL` (probed). The tcp app srx is for
+  MSG endpoints, which need EQ/CM — out of scope until that epic.
+- `fi_scalable_ep` is `-FI_ENOSYS` on tcp/tcp;ofi_rxm/shm 1.22.0
+  (all three install `fi_no_scalable_ep`); SEP is live only on
+  `sockets` among the installed providers.
+- The counters ARE universal on the installed providers (open on
+  sockets/tcp/tcp;ofi_rxm/shm, identical add/set/read/wait
+  semantics, one counter binds cleanly to two endpoints) — the
+  multi-PE test's progress model rests on that probe.

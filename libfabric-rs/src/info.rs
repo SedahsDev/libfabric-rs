@@ -172,6 +172,17 @@ impl Info<'_> {
         self.cstr(self.domain_attr().name)
     }
 
+    /// The endpoint type this record builds (`fi_info.ep_attr.type`):
+    /// `FI_EP_MSG` (connected, needs the EQ/CM surface this crate has
+    /// not wrapped), `FI_EP_RDM` (connectionless, AV-addressed — the
+    /// type every endpoint in this crate is brought up on) or
+    /// `FI_EP_DGRAM` (out of charter scope). Exposed as the raw
+    /// `fi_ep_type` value; compare against
+    /// `fi_sys::bindings::fi_ep_type::FI_EP_RDM`.
+    pub fn ep_type(&self) -> fi_sys::bindings::fi_ep_type {
+        self.ep_attr().type_
+    }
+
     /// The capability bits this record advertises (`fi_info.caps`) as
     /// the raw FI_* bit set (`FI_MSG`, `FI_TAGGED`, `FI_RMA`,
     /// `FI_ATOMICS`, ... — the `fi-sys` constants). Callers that will
@@ -193,6 +204,14 @@ impl Info<'_> {
         let p = self.info().fabric_attr;
         assert!(!p.is_null(), "fi_info.fabric_attr is NULL");
         p
+    }
+
+    fn ep_attr(&self) -> &fi_sys::bindings::fi_ep_attr {
+        // SAFETY: as info(): ep_attr is a sub-struct the list filled
+        // in and owns for as long as the node lives.
+        let p = self.info().ep_attr;
+        assert!(!p.is_null(), "fi_info.ep_attr is NULL");
+        unsafe { &*p }
     }
 
     fn info(&self) -> &fi_sys::bindings::fi_info {

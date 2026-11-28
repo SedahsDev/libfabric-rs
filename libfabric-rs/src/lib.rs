@@ -11,8 +11,13 @@
 //! regions, `fi_mr_reg`/`fi_mr_regattr`), [`rma`] (one-sided writes
 //! and reads, `fi_write`/`fi_read`/`fi_inject_write`) and [`atomic`]
 //! (remote atomics, `fi_atomic`/`fi_fetch_atomic`/
-//! `fi_compare_atomic` + validity probes). Later PRs add counters,
-//! scalable endpoints and more per the charter's v1 scope.
+//! `fi_compare_atomic` + validity probes), [`cntr`] (completion
+//! counters, `fi_cntr_open`/`fi_cntr_add`/`fi_cntr_set`/
+//! `fi_cntr_read`/`fi_cntr_wait`), [`srx`] (shared receive contexts,
+//! `fi_srx_context`, one receive queue for many endpoints) and
+//! [`sep`] (scalable endpoints, `fi_scalable_ep` +
+//! `fi_tx_context`/`fi_rx_context` + `fi_rx_addr` addressing). Later
+//! PRs add the rest of the charter's v1 scope.
 //!
 //! # Born LLM-generated
 //!
@@ -84,7 +89,7 @@
 //! // must not compile (the 'static outlives every borrow Ep holds).
 //! use libfabric_rs::ep::Ep;
 //! fn assert_sync<T: Sync>() {}
-//! assert_sync::<Ep<'static, 'static, 'static, 'static>>();
+//! assert_sync::<Ep<'static, 'static, 'static, 'static, 'static, 'static>>();
 //! ```
 //!
 //! ```compile_fail
@@ -95,12 +100,47 @@
 //! assert_send::<Mr<'static>>();
 //! ```
 //!
+//! ```compile_fail
+//! // Cntr is pinned !Send: moving it to another thread via safe code
+//! // must not compile.
+//! use libfabric_rs::cntr::Cntr;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<Cntr<'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // Srx is pinned !Sync: sharing it across threads via safe code
+//! // must not compile (a shared receive context is shared across
+//! // ENDPOINTS, not threads — the threading contract is the
+//! // application's).
+//! use libfabric_rs::srx::Srx;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<Srx<'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // ScalableEp is pinned !Send: moving it to another thread via safe
+//! // code must not compile (a SEP's contexts are the multi-thread
+//! // surface — but which thread may touch which context is an
+//! // FI_THREAD_* contract, not a raw wrapper's promise).
+//! use libfabric_rs::sep::ScalableEp;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<ScalableEp<'static, 'static>>();
+//! ```
+//!
 //! # Completion semantics (honest docs, no papering over)
 //!
 //! libfabric is request/CQ-based, unlike UCX's status-return calls: data
 //! operations queue completions that the application must read from
 //! completion queues (or counters). No wrapper in this crate hides
-//! that behind a synchronous-looking return. The reading surface is
+//! that behind a synchronous-looking return. Counters
+//! ([`cntr::Cntr`]) are the light-weight completion mechanism next
+//! to the CQ: a bound counter grows with each completion and can be
+//! polled (`read`) or blocked on (`wait`), but it carries no payload,
+//! tag or context — when the data matters, the CQ is still the
+//! mechanism, and the multi-process tests use counters as the
+//! *progress* signal with a final CQ drain only for payload
+//! verification. The reading surface is
 //! [`cq::Cq::read_tagged`] (one `FI_CQ_FORMAT_TAGGED` entry per call,
 //! polling) plus [`cq::Cq::readerr`] for error completions, and every
 //! operation's docs state its completion mechanism: `tsend`/`trecv`
@@ -125,6 +165,7 @@
 
 pub mod atomic;
 pub mod av;
+pub mod cntr;
 pub mod cq;
 pub mod domain;
 pub mod ep;
@@ -133,6 +174,8 @@ pub mod fabric;
 pub mod info;
 pub mod mr;
 pub mod rma;
+pub mod sep;
+pub mod srx;
 
 #[cfg(test)]
 mod threading_assert;
@@ -142,6 +185,7 @@ mod testing;
 
 pub use atomic::{AtomicElem, AtomicOp, CompareAtomicOp, FetchAtomicOp};
 pub use av::{Av, AvAttr, AvType, FiAddr, FI_ADDR_NOTAVAIL, FI_ADDR_UNSPEC};
+pub use cntr::{Cntr, CntrAttr, CntrEvents, CntrWait};
 pub use cq::{Cq, CqAttr, CqErrEntry, CqFormat, TaggedEntry};
 pub use domain::Domain;
 pub use ep::Ep;
@@ -149,3 +193,5 @@ pub use error::Error;
 pub use fabric::Fabric;
 pub use info::{FabricInfo, Info};
 pub use mr::{Mr, MrAccess, MrAttr};
+pub use sep::{rx_addr, ScalableEp, SepRx, SepTx};
+pub use srx::Srx;
