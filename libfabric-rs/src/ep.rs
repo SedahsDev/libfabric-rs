@@ -103,12 +103,13 @@ impl<'d> Domain<'d> {
     ///
     /// The same counter may be bound to several endpoints (the
     /// credit/responder pattern); each endpoint may bind only one
-    /// counter per operation type. One RX counter bound to two
-    /// endpoints counting both is probed in the committed C probe
-    /// (`probes/epic4_probe.c`, PROBE_SRX_MODE=cntrep) on 1.22.0
-    /// `sockets`, `tcp`, `tcp;ofi_rxm` and `shm`; the Rust
-    /// multi-process test uses per-endpoint counter pairs (to
-    /// observe dispatch) and is not the witness for the sharing.
+    /// counter per operation type. A shared RX counter counting
+    /// receives on BOTH of two srx-bound endpoints is probed in the
+    /// committed C probe (`probes/epic4_probe.c`, default srx path —
+    /// reads 1 after the ping-side completion, 2 after the pong-side;
+    /// SOCKET ONLY, the other providers do not reach that path);
+    /// the Rust multi-process test uses per-endpoint counter pairs
+    /// (to observe dispatch) and is not the witness for the sharing.
     pub fn endpoint_cntr<'av, 'tx, 'rx, 'c>(
         &'d self,
         info: &Info<'_>,
