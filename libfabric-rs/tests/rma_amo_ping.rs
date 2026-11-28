@@ -432,7 +432,7 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             // earlier eager inject was delivered (the fabtests
             // pattern; tcp is a reliable, ordered transport).
             let inject_buf = *b"INJECT";
-            let bang = [b'!'];
+            let bang = *b"!";
             ep.inject_write(&inject_buf, dest, 32, key)?;
             // SAFETY: bang stays valid until the completion below is
             // read (the fi_write contract).
