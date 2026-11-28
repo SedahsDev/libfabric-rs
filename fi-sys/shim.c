@@ -104,3 +104,110 @@ ssize_t fi_shim_tinject(struct fid_ep *ep, const void *buf, size_t len,
 {
     return fi_tinject(ep, buf, len, dest_addr, tag);
 }
+
+/* Epic 3 — MR / RMA / atomics: as for Epic 2, each wrapper calls the
+ * real static-inline libfabric dispatcher (domain->mr for the MR
+ * family, ep->rma for RMA, ep->atomic for atomics and their validity
+ * probes), so ops-table lookup and flag handling stay libfabric's
+ * own. */
+
+int fi_shim_mr_reg(struct fid_domain *domain, const void *buf, size_t len,
+                   uint64_t acs, uint64_t offset, uint64_t requested_key,
+                   uint64_t flags, struct fid_mr **mr, void *context)
+{
+    return fi_mr_reg(domain, buf, len, acs, offset, requested_key, flags,
+                     mr, context);
+}
+
+struct fi_info *fi_shim_allocinfo(void)
+{
+    return fi_allocinfo();
+}
+
+int fi_shim_mr_regattr(struct fid_domain *domain,
+                       const struct fi_mr_attr *attr, uint64_t flags,
+                       struct fid_mr **mr)
+{
+    return fi_mr_regattr(domain, attr, flags, mr);
+}
+
+void *fi_shim_mr_desc(struct fid_mr *mr)
+{
+    return fi_mr_desc(mr);
+}
+
+uint64_t fi_shim_mr_key(struct fid_mr *mr)
+{
+    return fi_mr_key(mr);
+}
+
+ssize_t fi_shim_write(struct fid_ep *ep, const void *buf, size_t len,
+                      void *desc, fi_addr_t dest_addr, uint64_t addr,
+                      uint64_t key, void *context)
+{
+    return fi_write(ep, buf, len, desc, dest_addr, addr, key, context);
+}
+
+ssize_t fi_shim_read(struct fid_ep *ep, void *buf, size_t len, void *desc,
+                     fi_addr_t src_addr, uint64_t addr, uint64_t key,
+                     void *context)
+{
+    return fi_read(ep, buf, len, desc, src_addr, addr, key, context);
+}
+
+ssize_t fi_shim_inject_write(struct fid_ep *ep, const void *buf, size_t len,
+                             fi_addr_t dest_addr, uint64_t addr,
+                             uint64_t key)
+{
+    return fi_inject_write(ep, buf, len, dest_addr, addr, key);
+}
+
+ssize_t fi_shim_atomic(struct fid_ep *ep, const void *buf, size_t count,
+                       void *desc, fi_addr_t dest_addr, uint64_t addr,
+                       uint64_t key, enum fi_datatype datatype,
+                       enum fi_op op, void *context)
+{
+    return fi_atomic(ep, buf, count, desc, dest_addr, addr, key, datatype,
+                    op, context);
+}
+
+ssize_t fi_shim_fetch_atomic(struct fid_ep *ep, const void *buf, size_t count,
+                             void *desc, void *result, void *result_desc,
+                             fi_addr_t dest_addr, uint64_t addr, uint64_t key,
+                             enum fi_datatype datatype, enum fi_op op,
+                             void *context)
+{
+    return fi_fetch_atomic(ep, buf, count, desc, result, result_desc,
+                           dest_addr, addr, key, datatype, op, context);
+}
+
+ssize_t fi_shim_compare_atomic(struct fid_ep *ep, const void *buf,
+                               size_t count, void *desc, const void *compare,
+                               void *compare_desc, void *result,
+                               void *result_desc, fi_addr_t dest_addr,
+                               uint64_t addr, uint64_t key,
+                               enum fi_datatype datatype, enum fi_op op,
+                               void *context)
+{
+    return fi_compare_atomic(ep, buf, count, desc, compare, compare_desc,
+                            result, result_desc, dest_addr, addr, key,
+                            datatype, op, context);
+}
+
+int fi_shim_atomicvalid(struct fid_ep *ep, enum fi_datatype datatype,
+                        enum fi_op op, size_t *count)
+{
+    return fi_atomicvalid(ep, datatype, op, count);
+}
+
+int fi_shim_fetch_atomicvalid(struct fid_ep *ep, enum fi_datatype datatype,
+                              enum fi_op op, size_t *count)
+{
+    return fi_fetch_atomicvalid(ep, datatype, op, count);
+}
+
+int fi_shim_compare_atomicvalid(struct fid_ep *ep, enum fi_datatype datatype,
+                                enum fi_op op, size_t *count)
+{
+    return fi_compare_atomicvalid(ep, datatype, op, count);
+}

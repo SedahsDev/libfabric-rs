@@ -32,6 +32,10 @@ mod asserts {
         crate::ep::Ep<'static, 'static, 'static, 'static>: Send,
         Sync
     );
+    // Epic 3 surface: an MR is an object handle in the same domain —
+    // its registration and the provider's key maps are not promises a
+    // wrapper can make thread-safe.
+    assert_not_impl_any!(crate::mr::Mr<'static>: Send, Sync);
 
     // POD values copied out of libfabric carry no handle, but they do
     // carry raw pointers (op_context, buf, err_data), so the type
