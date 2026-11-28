@@ -98,9 +98,17 @@ pub struct EqEntry {
     /// the join goes through — which differs from the new `mc`
     /// (probed, `probes/epic5_fix_probe.c` cell E1: `same=0`). Do
     /// not use this field to correlate the event with an
-    /// [`Mc`](crate::coll::Mc);
-    /// the posted `context` (in [`EqEntry::data`]) is the join's
-    /// correlation key.
+    /// [`Mc`](crate::coll::Mc).
+    ///
+    /// The join's correlation `context` is the posted value at
+    /// offset 8 of the 24-byte entry — this wrapper does NOT
+    /// surface it: the read parses the 16-byte
+    /// `fi_eq_cm_entry`-shaped header (loading that offset as
+    /// `info`), so a caller looking for their posted context in
+    /// [`EqEntry::data`] will not find it there (`data` is the
+    /// zeroed bytes at offset 16). Correlate by the event id
+    /// (this wrapper reads one EQ; keep one outstanding join)
+    /// — do not use `data` as a join correlation key.
     pub fid: *mut std::os::raw::c_void,
     /// Trailing event bytes beyond the entry header, copied out of
     /// the queue (empty when the provider wrote none).

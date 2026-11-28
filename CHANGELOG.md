@@ -667,7 +667,7 @@ ENOSYS matrix for every other provider.
 | provider | default view | `FI_COLLECTIVE`-hinted (named) | query | av_set | join | group ops |
 |---|---|---|---|---|---|---|
 | `tcp` | no caps | named `tcp` hint → rc 0, `tcp;ofi_rxm` caps records (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
-| `tcp;ofi_rxm` (cap-less stack) | no caps | — | ENOSYS×9 | ENOSYS | **any join is signal 11** (fix-probe N2; pass C skipped this leg — it does not answer ENOSYS) | stub table → ENOSYS |
+| `tcp;ofi_rxm` (cap-less stack) | no caps | — | ENOSYS×9 | ENOSYS | not measured (the stack's own `fi_av_set` is ENOSYS — no join call exists; pass C skipped this leg for exactly that reason). **A cap-less EP on the CAPS domain** is the shape that crashes: **any join is signal 11** (fix-probe N2) — closed by the `endpoint_coll` cap refusal | stub table → ENOSYS |
 | `tcp;ofi_rxm` (**caps stack**) | — | **YES** | 5 ops `0` / 4 ENOSYS (fix-probe Q, typed inputs) | **works** | **works** (EQ event) | **barrier/barrier2/broadcast/allreduce/allgather/scatter work; alltoall/reduce/reduce_scatter/gather ENOSYS** |
 | `udp;ofi_rxd` | no caps | named hint → `-FI_ENODATA` (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
 | `shm` | no caps | named hint → `-FI_ENODATA` (fix-probe H) | ENOSYS×9 | ENOSYS | ENOSYS | table NULL |
