@@ -687,7 +687,11 @@ fn check_leg(leg: u32, target: &[u64; 8]) {
         7 => {
             // The mismatched cswap must not have swapped.
             assert_eq!(tb_i64(target, 2), 999, "failed cswap leaves the cell");
-            assert_eq!(tb_u64(target, 3), 0xC0FFEE, "u64 cell untouched by the i64 cswap");
+            assert_eq!(
+                tb_u64(target, 3),
+                0xC0FFEE,
+                "u64 cell untouched by the i64 cswap"
+            );
         }
         8 => {
             // FI_ATOMIC_READ fetches without modifying.
