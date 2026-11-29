@@ -74,13 +74,32 @@ fi
 echo "md5s differ — proceeding to interleaved timing."
 
 mkdir -p /tmp/lto-ab
+# Wall time per rep is the honest comparator: format-independent (the
+# raw per-rep outputs are kept below for detailed parsing), immune to
+# the NUL-byte hazard of parsing captured output, and end-to-end.
+a_times=()
+b_times=()
 for rep in $(seq 1 "$REPS"); do
-    "$A_BIN" > "/tmp/lto-ab/a-$rep.txt"
-    "$B_BIN" > "/tmp/lto-ab/b-$rep.txt"
+    t0=$(date +%s.%N); "$A_BIN" > "/tmp/lto-ab/a-$rep.txt" 2>&1; t1=$(date +%s.%N)
+    a_times+=("$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.6f", b-a}')")
+    t0=$(date +%s.%N); "$B_BIN" > "/tmp/lto-ab/b-$rep.txt" 2>&1; t1=$(date +%s.%N)
+    b_times+=("$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.6f", b-a}')")
     echo "rep $rep/$REPS done (A then B, interleaved by construction)"
 done
 
+median() {
+    printf '%s\n' "$@" | sort -g | awk '{v[NR]=$1} END{if(NR%2) print v[(NR+1)/2]; else printf "%.6f", (v[NR/2]+v[NR/2+1])/2}'
+}
+
+MED_A=$(median "${a_times[@]}")
+MED_B=$(median "${b_times[@]}")
 echo "== medians (the honest comparator) =="
-echo "A runs in /tmp/lto-ab/a-*.txt, B runs in /tmp/lto-ab/b-*.txt."
-echo "Take the median of each set, compare the two medians, and record the"
-echo "delta WITH the md5s above. Expected on tcp;ofi_rxm: ~no delta."
+echo "A median: ${MED_A}s   (raw per-rep times + outputs: /tmp/lto-ab/a-*.txt)"
+echo "B median: ${MED_B}s   (raw per-rep times + outputs: /tmp/lto-ab/b-*.txt)"
+awk -v a="$MED_A" -v b="$MED_B" 'BEGIN{
+    d=(b-a)/a*100;
+    printf "delta: %+.2f%% (B vs A)\n", d;
+    if (a == 0 || b == 0) { print "median is zero — the runs did not execute; do not record numbers"; exit 1 }
+}'
+echo "Record the delta WITH the md5s above. Expected on tcp;ofi_rxm: ~no delta"
+echo "(disclosed); the verdict measurement belongs on CXI hardware."
