@@ -45,6 +45,16 @@
 //! 8. `fi_fetch_atomic` FI_ATOMIC_READ u64: value fetched (0xC0FFEE),
 //!    cell untouched — the atomic-read-as-RMA leg.
 //!
+//! 9..21. The surfaced-op growth legs (every new enum member and both
+//!    new 32-bit datatypes exercised at least once per family where
+//!    wrapped, value-asserted on BOTH sides): MIN/MAX on atomic and
+//!    fetch i64 (legs 9–12), the fetch-family swap WRITE i64 (leg 13),
+//!    BOR/BAND/BXOR on u64 (legs 14–16), and the 32-bit legs MIN/MAX
+//!    i32 (legs 17–18) plus BOR/BAND/BXOR u32 (legs 19–21). Operand
+//!    semantics per fi_atomic.3: every op is `cell OP operand`; the
+//!    bitwise ops are commutative, so the asserts pin VALUES, never
+//!    operand order.
+//!
 //! Addressing honesty (fi_mr.3): tcp;ofi_rxm 1.22.0 reports mr_mode 0
 //! — no FI_MR_VIRT_ADDR, no FI_MR_PROV_KEY — so the peer addresses the
 //! region as 0-based offset + key, and PE0's requested_key IS the key
@@ -58,8 +68,8 @@
 //! remote peer never uses it (fi_rma.3).
 
 use libfabric_rs::{
-    AtomicOp, Av, AvAttr, CompareAtomicOp, Cq, CqAttr, CqFormat, Domain, Ep, Error, Fabric,
-    FabricInfo, FetchAtomicOp, MrAccess, MrAttr, TaggedEntry, FI_ADDR_UNSPEC,
+    AtomicElem, AtomicOp, Av, AvAttr, CompareAtomicOp, Cq, CqAttr, CqFormat, Domain, Ep, Error,
+    Fabric, FabricInfo, FetchAtomicOp, MrAccess, MrAttr, TaggedEntry, FI_ADDR_UNSPEC,
 };
 use std::fmt;
 use std::io::Write;
@@ -280,18 +290,48 @@ fn pe_main(role: u32) -> Result<(), Fail> {
 
     // The validity matrix this test's legs rely on (forced provider,
     // so the positive checks are deterministic — observed on 1.22.0
-    // tcp;ofi_rxm by probing the same ep in C first):
-    // atomic(i64,Write) / fetch(i64,Sum) / fetch(u64,AtomicRead) /
-    // compare(i64,CSWAP) / compare(u64,CSWAP) all Ok with max_count
-    // >= 1. The cross-family pairs (e.g. CSWAP in the fetch family)
-    // are unrepresentable in the typed enum surface — that is the
-    // type-checking working, not an omission.
+    // tcp;ofi_rxm by probing the same ep in C first,
+    // probes/atomic_ops_probe.c): the pre-existing pairs
+    // (atomic i64 Write; fetch i64 Add; fetch u64 Read;
+    // compare i64/u64 CSWAP) plus the growth pairs legs 9–21 post —
+    // Min/Max/Write on both data families and Bor/Band/Bxor on both
+    // widths, all four datatypes. The cross-family pairs (e.g. CSWAP
+    // in the fetch family) are unrepresentable in the typed enum
+    // surface — that is the type-checking working, not an omission.
     assert!(ep.atomic_valid::<i64>(AtomicOp::Write)? >= 1);
     assert!(ep.atomic_valid::<i64>(AtomicOp::Add)? >= 1);
     assert!(ep.fetch_atomic_valid::<i64>(FetchAtomicOp::Add)? >= 1);
     assert!(ep.fetch_atomic_valid::<u64>(FetchAtomicOp::Read)? >= 1);
     assert!(ep.compare_atomic_valid::<i64>(CompareAtomicOp::Cswap)? >= 1);
     assert!(ep.compare_atomic_valid::<u64>(CompareAtomicOp::Cswap)? >= 1);
+    // The growth pairs, every (datatype, op) leg 9–21 posts:
+    for op in [
+        AtomicOp::Min,
+        AtomicOp::Max,
+        AtomicOp::Bor,
+        AtomicOp::Band,
+        AtomicOp::Bxor,
+    ] {
+        assert!(ep.atomic_valid::<i64>(op)? >= 1, "atomic i64 {op:?}");
+        assert!(ep.atomic_valid::<u64>(op)? >= 1, "atomic u64 {op:?}");
+        assert!(ep.atomic_valid::<i32>(op)? >= 1, "atomic i32 {op:?}");
+        assert!(ep.atomic_valid::<u32>(op)? >= 1, "atomic u32 {op:?}");
+    }
+    for op in [
+        FetchAtomicOp::Write,
+        FetchAtomicOp::Min,
+        FetchAtomicOp::Max,
+        FetchAtomicOp::Bor,
+        FetchAtomicOp::Band,
+        FetchAtomicOp::Bxor,
+    ] {
+        assert!(ep.fetch_atomic_valid::<i64>(op)? >= 1, "fetch i64 {op:?}");
+        assert!(ep.fetch_atomic_valid::<u64>(op)? >= 1, "fetch u64 {op:?}");
+        assert!(ep.fetch_atomic_valid::<i32>(op)? >= 1, "fetch i32 {op:?}");
+        assert!(ep.fetch_atomic_valid::<u32>(op)? >= 1, "fetch u32 {op:?}");
+    }
+    assert!(ep.compare_atomic_valid::<i32>(CompareAtomicOp::Cswap)? >= 1);
+    assert!(ep.compare_atomic_valid::<u32>(CompareAtomicOp::Cswap)? >= 1);
 
     // The one-op-at-a-time data-op context: both PEs post at most one
     // operation at a time and correlate it by this pointer.
@@ -372,7 +412,7 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             // ack recv for leg N is posted BEFORE the go for leg N-1
             // is sent, so no ack can arrive unposted (and the strict
             // ping-pong means no op lands while a check runs).
-            for leg in 0..9u32 {
+            for leg in 0..22u32 {
                 // SAFETY: ack_buf/ack_ctx stay valid until the recv
                 // completion is read (the trecv contract); posted
                 // fresh each leg.
@@ -652,8 +692,217 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             };
             assert_op_completion(&tx, op_ctx_ptr, "PE1 TX: fetch read completion")?;
             assert_eq!(read_result[0], 0xC0FFEE, "atomic read fetches the value");
-            // Final leg tail: the same ack/go exchange as every leg.
+            // Final leg-8 tail: the same ack/go exchange as every leg.
             leg_io.ack_and_wait_go(&ep, &tx, &rx)?;
+
+            // Legs 9–21: the surfaced-op growth (new enum members and
+            // the 32-bit AtomicElem types). Every op is
+            // `cell OP operand` per fi_atomic.3; the fetched old
+            // value is asserted HERE, the new cell value by PE0's
+            // check_leg after the ack. The legs choose operands so a
+            // no-op or a wrong op would fail the value assert (the
+            // bitwise ops are commutative — only the VALUE is
+            // pinned, never an operand order).
+
+            // Leg 9: atomic MIN i64 @16 — cell 999, operand 500 → 500.
+            atomic_leg(
+                "PE1 fi_atomic(min i64)",
+                500i64,
+                AtomicOp::Min,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                16,
+                key,
+                op_ctx_ptr,
+            )?;
+
+            // Leg 10: fetch MAX i64 @16 — cell 500, operand 900 → 900;
+            // the fetched old value is the 500 leg 9 left.
+            let old = fetch_leg(
+                "PE1 fi_fetch_atomic(max i64)",
+                900i64,
+                FetchAtomicOp::Max,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                16,
+                key,
+                op_ctx_ptr,
+            )?;
+            assert_eq!(old, 500, "fetch max must return the pre-op value");
+
+            // Leg 11: atomic MAX i64 @16 — cell 900, operand 950 → 950.
+            atomic_leg(
+                "PE1 fi_atomic(max i64)",
+                950i64,
+                AtomicOp::Max,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                16,
+                key,
+                op_ctx_ptr,
+            )?;
+
+            // Leg 12: fetch MIN i64 @16 — cell 950, operand 901 → 901.
+            let old = fetch_leg(
+                "PE1 fi_fetch_atomic(min i64)",
+                901i64,
+                FetchAtomicOp::Min,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                16,
+                key,
+                op_ctx_ptr,
+            )?;
+            assert_eq!(old, 950, "fetch min must return the pre-op value");
+
+            // Leg 13: fetch WRITE i64 @16 — the swap: cell ← 0x1234,
+            // old 901 fetched back.
+            let old = fetch_leg(
+                "PE1 fi_fetch_atomic(write i64)",
+                0x1234i64,
+                FetchAtomicOp::Write,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                16,
+                key,
+                op_ctx_ptr,
+            )?;
+            assert_eq!(old, 901, "fetch write must return the pre-op value");
+
+            // Leg 14: atomic BOR u64 @24 — cell 0xC0FFEE, operand
+            // 0x0F → 0xC0FFEE | 0x0F = 0xC0FFEF.
+            atomic_leg(
+                "PE1 fi_atomic(bor u64)",
+                0x0000000Fu64,
+                AtomicOp::Bor,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                24,
+                key,
+                op_ctx_ptr,
+            )?;
+
+            // Leg 15: fetch BAND u64 @24 — cell 0xC0FFEF, operand
+            // 0xFFFF00FF → 0xC0FFEF & 0xFFFF00FF = 0xC000EF.
+            let old = fetch_leg(
+                "PE1 fi_fetch_atomic(band u64)",
+                0xFFFF00FFu64,
+                FetchAtomicOp::Band,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                24,
+                key,
+                op_ctx_ptr,
+            )?;
+            assert_eq!(old, 0xC0FFEF, "fetch band must return the pre-op value");
+
+            // Leg 16: atomic BXOR u64 @24 — cell 0xC000EF, operand
+            // 0x000F000F → 0xC000EF ^ 0x000F000F = 0xCF00E0.
+            atomic_leg(
+                "PE1 fi_atomic(bxor u64)",
+                0x000F000Fu64,
+                AtomicOp::Bxor,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                24,
+                key,
+                op_ctx_ptr,
+            )?;
+
+            // Leg 17: atomic MIN i32 @40 — cell 0, operand -5 → -5
+            // (the first 32-bit datatype leg; the cell is the low
+            // half of u64 slot 5).
+            atomic_leg(
+                "PE1 fi_atomic(min i32)",
+                -5i32,
+                AtomicOp::Min,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                40,
+                key,
+                op_ctx_ptr,
+            )?;
+
+            // Leg 18: fetch MAX i32 @44 — cell 0 (the high half of
+            // slot 5), operand 3 → 3, old 0 fetched.
+            let old = fetch_leg(
+                "PE1 fi_fetch_atomic(max i32)",
+                3i32,
+                FetchAtomicOp::Max,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                44,
+                key,
+                op_ctx_ptr,
+            )?;
+            assert_eq!(old, 0, "fetch max i32 must return the pre-op value");
+
+            // Leg 19: fetch BOR u32 @48 — cell 0 (low half of slot 6),
+            // operand 0x55 → 0x55, old 0 fetched.
+            let old = fetch_leg(
+                "PE1 fi_fetch_atomic(bor u32)",
+                0x55u32,
+                FetchAtomicOp::Bor,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                48,
+                key,
+                op_ctx_ptr,
+            )?;
+            assert_eq!(old, 0, "fetch bor u32 must return the pre-op value");
+
+            // Leg 20: atomic BAND u32 @48 — cell 0x55, operand
+            // 0x0F0F → 0x55 & 0x0F0F = 0x05.
+            atomic_leg(
+                "PE1 fi_atomic(band u32)",
+                0x0F0Fu32,
+                AtomicOp::Band,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                48,
+                key,
+                op_ctx_ptr,
+            )?;
+
+            // Leg 21 (last): fetch BXOR u32 @52 — cell 0 (the high
+            // half of slot 6), operand 0x1234 → 0x1234, old 0 fetched.
+            let old = fetch_leg(
+                "PE1 fi_fetch_atomic(bxor u32)",
+                0x1234u32,
+                FetchAtomicOp::Bxor,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                52,
+                key,
+                op_ctx_ptr,
+            )?;
+            assert_eq!(old, 0, "fetch bxor u32 must return the pre-op value");
         }
         r => panic!("role must be 0 or 1, got {r}"),
     }
@@ -697,6 +946,39 @@ fn check_leg(leg: u32, target: &[u64; 8]) {
             // FI_ATOMIC_READ fetches without modifying.
             assert_eq!(tb_u64(target, 3), 0xC0FFEE, "atomic read leaves the cell");
         }
+        9 => assert_eq!(tb_i64(target, 2), 500, "atomic min leg (999 vs 500)"),
+        10 => assert_eq!(tb_i64(target, 2), 900, "fetch max leg (500 vs 900)"),
+        11 => assert_eq!(tb_i64(target, 2), 950, "atomic max leg (900 vs 950)"),
+        12 => assert_eq!(tb_i64(target, 2), 901, "fetch min leg (950 vs 901)"),
+        13 => assert_eq!(tb_i64(target, 2), 0x1234, "fetch write leg (the swap)"),
+        14 => assert_eq!(
+            tb_u64(target, 3),
+            0xC0FFEF,
+            "atomic bor leg (0xC0FFEE | 0x0F)"
+        ),
+        15 => assert_eq!(
+            tb_u64(target, 3),
+            0xC000EF,
+            "fetch band leg (0xC0FFEF & 0xFFFF00FF)"
+        ),
+        16 => assert_eq!(
+            tb_u64(target, 3),
+            0xCF00E0,
+            "atomic bxor leg (0xC000EF ^ 0x000F000F)"
+        ),
+        17 => assert_eq!(tb_i32_off(target, 40), -5, "atomic min i32 leg (0 vs -5)"),
+        18 => assert_eq!(tb_i32_off(target, 44), 3, "fetch max i32 leg (0 vs 3)"),
+        19 => assert_eq!(tb_u32_off(target, 48), 0x55, "fetch bor u32 leg (0 | 0x55)"),
+        20 => assert_eq!(
+            tb_u32_off(target, 48),
+            0x05,
+            "atomic band u32 leg (0x55 & 0x0F0F)"
+        ),
+        21 => assert_eq!(
+            tb_u32_off(target, 52),
+            0x1234,
+            "fetch bxor u32 leg (0 ^ 0x1234)"
+        ),
         n => panic!("PE0 has no check for leg {n}"),
     }
     raw_stderr(&format!("PE0: leg {leg} check passed\n"));
@@ -707,6 +989,25 @@ fn check_leg(leg: u32, target: &[u64; 8]) {
 fn tb_i64(target: &[u64; 8], idx: usize) -> i64 {
     // read_volatile per the Mr CONTRACT: the cell is peer-written via DMA.
     unsafe { std::ptr::read_volatile(&target[idx]) as i64 }
+}
+
+/// The i32 cell at byte `off` of the target (the 32-bit legs'
+/// datatype), read the same volatile way as `tb_i64` — peer-written
+/// memory, FFI-clobber reads only. `off` must be 4-aligned (the
+/// legs use 40/44).
+fn tb_i32_off(target: &[u64; 8], off: usize) -> i32 {
+    debug_assert_eq!(off % 4, 0, "i32 cell must be 4-aligned");
+    // SAFETY: `off + 4 <= 64` for every legs' offset, and the u8* →
+    // i32* cast keeps the 4-alignment of `off` (the target base is
+    // 8-aligned). read_volatile per the Mr CONTRACT.
+    unsafe { std::ptr::read_volatile(target.as_ptr().cast::<u8>().add(off).cast::<i32>()) }
+}
+
+/// The u32 cell at byte `off` of the target, read as `tb_i32_off`.
+fn tb_u32_off(target: &[u64; 8], off: usize) -> u32 {
+    debug_assert_eq!(off % 4, 0, "u32 cell must be 4-aligned");
+    // SAFETY: as tb_i32_off.
+    unsafe { std::ptr::read_volatile(target.as_ptr().cast::<u8>().add(off).cast::<u32>()) }
 }
 
 /// PE1's per-leg protocol channels: the ack/go message buffers, their
@@ -760,6 +1061,91 @@ impl LegIo {
         assert_eq!(entry.op_context, go_ctx_ptr, "go recv completion context");
         Ok(())
     }
+}
+
+/// PE1's non-fetching atomic-leg driver (legs 9–21): post one `T`-typed
+/// operand through the EAGAIN retry path, drain the context-correlated
+/// TX completion, then run the strict ack/go tail so PE0 checks its
+/// own memory before the next leg lands. The operands are chosen so
+/// the op's effect is observable (a no-op would fail PE0's check).
+// 10 args: what/operand/op + the ep/Cq pair + the LegIo tail state +
+// the addressing pair + the context pointer — the same shape every
+// leg posts; collapsing it would hide the one-op-per-leg protocol.
+#[allow(clippy::too_many_arguments)]
+fn atomic_leg<T: AtomicElem>(
+    what: &str,
+    operand: T,
+    op: AtomicOp,
+    ep: &Ep<'_, '_, '_, '_, '_, '_, '_>,
+    tx: &Cq<'_>,
+    rx: &Cq<'_>,
+    leg_io: &mut LegIo,
+    remote_addr: u64,
+    key: u64,
+    op_ctx_ptr: *mut c_void,
+) -> Result<(), Fail> {
+    let operand = [operand];
+    // SAFETY: `operand` stays valid and untouched until the
+    // completion below is read (the fi_atomic CONTRACT).
+    unsafe {
+        post_retry(
+            what,
+            || ep.atomic::<T>(&operand, op, leg_io.dest, remote_addr, key, op_ctx_ptr),
+            tx,
+            rx,
+        )?
+    };
+    let entry = poll_read(tx, &format!("{what} completion"))?;
+    assert_eq!(entry.op_context, op_ctx_ptr, "{what}: op_context");
+    leg_io.ack_and_wait_go(ep, tx, rx)
+}
+
+/// PE1's fetching atomic-leg driver: as `atomic_leg`, but the
+/// pre-operation value comes back and is returned for the PE1-side
+/// assert (results are written lazily — the completion above is
+/// drained before the value is read).
+#[allow(clippy::missing_panics_doc)]
+// 10 args, as `atomic_leg`: one fetch leg's full post shape.
+#[allow(clippy::too_many_arguments)]
+fn fetch_leg<T: AtomicElem + Default>(
+    what: &str,
+    operand: T,
+    op: FetchAtomicOp,
+    ep: &Ep<'_, '_, '_, '_, '_, '_, '_>,
+    tx: &Cq<'_>,
+    rx: &Cq<'_>,
+    leg_io: &mut LegIo,
+    remote_addr: u64,
+    key: u64,
+    op_ctx_ptr: *mut c_void,
+) -> Result<T, Fail> {
+    let operand = [operand];
+    let mut result = [T::default()];
+    // SAFETY: `operand` and `result` both stay valid and untouched
+    // until the completion below is read (the fi_fetch_atomic
+    // CONTRACT: results are written lazily).
+    unsafe {
+        post_retry(
+            what,
+            || {
+                ep.fetch_atomic::<T>(
+                    &operand,
+                    &mut result,
+                    op,
+                    leg_io.dest,
+                    remote_addr,
+                    key,
+                    op_ctx_ptr,
+                )
+            },
+            tx,
+            rx,
+        )?
+    };
+    let entry = poll_read(tx, &format!("{what} completion"))?;
+    assert_eq!(entry.op_context, op_ctx_ptr, "{what}: op_context");
+    leg_io.ack_and_wait_go(ep, tx, rx)?;
+    Ok(result[0])
 }
 
 /// Poll the TX CQ for the one expected data-op completion and assert

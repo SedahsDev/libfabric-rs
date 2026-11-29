@@ -2,17 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Remote atomics: `fi_atomic` / `fi_fetch_atomic` /
 //! `fi_compare_atomic`, plus the `fi_*_atomicvalid` probes, on a typed
-//! i64/u64 surface.
+//! i32/i64/u32/u64 surface.
 //!
 //! The typing is the point (charter: honest unsafe, no silent UB):
 //! the datatype is fixed by the Rust type argument ([`AtomicElem`],
-//! implemented for `i64` and `u64` — the 8-byte integer types the
-//! tcp-family providers' standard atomic tables cover) and the op by
-//! the per-family enums ([`AtomicOp`], [`FetchAtomicOp`],
-//! [`CompareAtomicOp`]). A datatype/op pair the provider does not
-//! implement surfaces as a real error — from the `*_valid` probe up
-//! front, or the same errno from the data op — never as a wild
-//! dispatch.
+//! implemented for `i32`, `i64`, `u32` and `u64` — the 4- and 8-byte
+//! integer types the tcp-family providers' standard atomic tables
+//! cover) and the op by the per-family enums ([`AtomicOp`],
+//! [`FetchAtomicOp`], [`CompareAtomicOp`]). A datatype/op pair the
+//! provider does not implement surfaces as a real error — from the
+//! `*_valid` probe up front, or the same errno from the data op —
+//! never as a wild dispatch.
+//!
+//! The observed 1.22.0 `tcp;ofi_rxm` validity matrix behind this
+//! surface (probed by `probes/atomic_ops_probe.c`, committed with the
+//! PR that grew the enums; every cell re-runnable): on ALL FOUR
+//! datatypes the atomic family supports
+//! Write/Add/Min/Max/Bor/Band/Bxor, the fetch family those plus
+//! Read, and the compare family the swaps — cross-family pairs
+//! (`FI_ATOMIC_READ` in the plain family, any data op in compare,
+//! `FI_CSWAP` outside compare) are rejected `-FI_EOPNOTSUPP`. The
+//! logical ops LOR/LAND/LXOR are probed VALID on both data families
+//! and NOT surfaced (no consumer; future work).
 
 use crate::av::FiAddr;
 use crate::ep::Ep;
@@ -26,18 +37,33 @@ mod sealed {
 use sealed::Sealed;
 
 /// An atomic element type this crate maps onto a `fi_datatype`.
-/// Implemented for `i64` (`FI_INT64`) and `u64` (`FI_UINT64`) only —
-/// sealed, so no third-party type can fabricate a datatype value the
-/// provider never declared.
+/// Implemented for `i32` (`FI_INT32`), `i64` (`FI_INT64`), `u32`
+/// (`FI_UINT32`) and `u64` (`FI_UINT64`) only — sealed, so no
+/// third-party type can fabricate a datatype value the provider never
+/// declared.
 pub trait AtomicElem: Sealed + Copy {
     /// The `fi_datatype` this Rust type maps onto.
     fn datatype() -> fi_sys::bindings::fi_datatype;
+}
+
+impl Sealed for i32 {}
+impl AtomicElem for i32 {
+    fn datatype() -> fi_sys::bindings::fi_datatype {
+        fi_sys::bindings::fi_datatype::FI_INT32
+    }
 }
 
 impl Sealed for i64 {}
 impl AtomicElem for i64 {
     fn datatype() -> fi_sys::bindings::fi_datatype {
         fi_sys::bindings::fi_datatype::FI_INT64
+    }
+}
+
+impl Sealed for u32 {}
+impl AtomicElem for u32 {
+    fn datatype() -> fi_sys::bindings::fi_datatype {
+        fi_sys::bindings::fi_datatype::FI_UINT32
     }
 }
 
@@ -50,6 +76,13 @@ impl AtomicElem for u64 {
 
 /// A non-fetching atomic operation (`fi_atomic`): the remote cell is
 /// overwritten with the operand's effect, nothing comes back.
+/// Operand semantics per fi_atomic.3: the remote cell becomes
+/// `cell OP operand` (Write: `operand`; Add: `cell + operand`;
+/// Min/Max: the smaller/larger of the two; Bor/Band/Bxor:
+/// `cell | / & / ^ operand` — the bitwise forms are commutative, so
+/// no operand order is observable, and the logical forms
+/// (LOR/LAND/LXOR) are deliberately not part of this enum: they are
+/// probed valid on 1.22.0 `tcp;ofi_rxm` but unwrapped — no consumer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtomicOp {
     /// Store the operand (`FI_ATOMIC_WRITE`).
@@ -57,6 +90,16 @@ pub enum AtomicOp {
     /// Add the operand (`FI_SUM` — the integer add operation of
     /// fi_atomic.3; there is no FI_ATOMIC_ADD opcode, the sum IS add).
     Add,
+    /// Store the smaller of cell and operand (`FI_MIN`).
+    Min,
+    /// Store the larger of cell and operand (`FI_MAX`).
+    Max,
+    /// Store the bitwise-or `cell | operand` (`FI_BOR`).
+    Bor,
+    /// Store the bitwise-and `cell & operand` (`FI_BAND`).
+    Band,
+    /// Store the bitwise-xor `cell ^ operand` (`FI_BXOR`).
+    Bxor,
 }
 
 impl AtomicOp {
@@ -64,12 +107,19 @@ impl AtomicOp {
         match self {
             AtomicOp::Write => fi_sys::bindings::fi_op::FI_ATOMIC_WRITE,
             AtomicOp::Add => fi_sys::bindings::fi_op::FI_SUM,
+            AtomicOp::Min => fi_sys::bindings::fi_op::FI_MIN,
+            AtomicOp::Max => fi_sys::bindings::fi_op::FI_MAX,
+            AtomicOp::Bor => fi_sys::bindings::fi_op::FI_BOR,
+            AtomicOp::Band => fi_sys::bindings::fi_op::FI_BAND,
+            AtomicOp::Bxor => fi_sys::bindings::fi_op::FI_BXOR,
         }
     }
 }
 
 /// A fetching atomic operation (`fi_fetch_atomic`): applies the
-/// operand AND returns the pre-operation value of the remote cell.
+/// operand AND returns the pre-operation value of the remote cell
+/// (same `cell OP operand` semantics as [`AtomicOp`], plus the swap
+/// form Write and the no-op Read).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchAtomicOp {
     /// Add the operand, fetch the old value (`FI_SUM`).
@@ -77,6 +127,22 @@ pub enum FetchAtomicOp {
     /// Fetch the value without modifying it (`FI_ATOMIC_READ`, the
     /// RMA read expressed as an atomic).
     Read,
+    /// Store the operand, fetch the old value (`FI_ATOMIC_WRITE` in
+    /// the FETCH family — the plain swap; same store as
+    /// [`AtomicOp::Write`] with the old value returned).
+    Write,
+    /// Store the smaller of cell and operand, fetch the old value
+    /// (`FI_MIN`).
+    Min,
+    /// Store the larger of cell and operand, fetch the old value
+    /// (`FI_MAX`).
+    Max,
+    /// Store the bitwise-or, fetch the old value (`FI_BOR`).
+    Bor,
+    /// Store the bitwise-and, fetch the old value (`FI_BAND`).
+    Band,
+    /// Store the bitwise-xor, fetch the old value (`FI_BXOR`).
+    Bxor,
 }
 
 impl FetchAtomicOp {
@@ -84,6 +150,12 @@ impl FetchAtomicOp {
         match self {
             FetchAtomicOp::Add => fi_sys::bindings::fi_op::FI_SUM,
             FetchAtomicOp::Read => fi_sys::bindings::fi_op::FI_ATOMIC_READ,
+            FetchAtomicOp::Write => fi_sys::bindings::fi_op::FI_ATOMIC_WRITE,
+            FetchAtomicOp::Min => fi_sys::bindings::fi_op::FI_MIN,
+            FetchAtomicOp::Max => fi_sys::bindings::fi_op::FI_MAX,
+            FetchAtomicOp::Bor => fi_sys::bindings::fi_op::FI_BOR,
+            FetchAtomicOp::Band => fi_sys::bindings::fi_op::FI_BAND,
+            FetchAtomicOp::Bxor => fi_sys::bindings::fi_op::FI_BXOR,
         }
     }
 }
@@ -301,9 +373,12 @@ impl Ep<'_, '_, '_, '_, '_, '_, '_> {
     /// `-FI_EOPNOTSUPP`) when it rejects the pair. A rejection here is
     /// what the data op would return too — probing is the cheap way to
     /// fail loudly instead of UB-ing silently. Observed matrix on
-    /// 1.22.0 `tcp;ofi_rxm` for both i64 and u64: Write/Add supported
-    /// (max_count 2036); Read and the swap ops are rejected in this
-    /// family (they belong to fetch/compare).
+    /// 1.22.0 `tcp;ofi_rxm` (probes/atomic_ops_probe.c), IDENTICAL in
+    /// shape on all four of i32/i64/u32/u64: Write/Add/Min/Max/
+    /// Bor/Band/Bxor supported — max_count 4072 on the 32-bit types,
+    /// 2036 on the 64-bit ones; Read and the swap ops are rejected in
+    /// this family (they belong to fetch/compare); the logical ops
+    /// LOR/LAND/LXOR are supported-but-unwrapped (no consumer).
     pub fn atomic_valid<T: AtomicElem>(&self, op: AtomicOp) -> Result<usize, Error> {
         let mut count: usize = 0;
         // SAFETY: `self.fid` is the live owned endpoint handle; the
@@ -322,8 +397,11 @@ impl Ep<'_, '_, '_, '_, '_, '_, '_> {
     }
 
     /// Probe a fetching pair (`fi_fetch_atomicvalid`). Observed on
-    /// 1.22.0 `tcp;ofi_rxm` for both i64 and u64: Add/Read supported
-    /// (max_count 2036); the swap ops are rejected in this family.
+    /// 1.22.0 `tcp;ofi_rxm` (probes/atomic_ops_probe.c), identical in
+    /// shape on all four datatypes: Write/Add/Min/Max/Bor/Band/Bxor
+    /// AND Read supported (max_count 4072 on the 32-bit types, 2036
+    /// on the 64-bit ones); the swap ops are rejected in this family
+    /// (compare-only); the logical LOR/LAND/LXOR supported-but-unwrapped.
     pub fn fetch_atomic_valid<T: AtomicElem>(&self, op: FetchAtomicOp) -> Result<usize, Error> {
         let mut count: usize = 0;
         // SAFETY: as for atomic_valid; fi_fetch_atomicvalid only probes
@@ -341,9 +419,12 @@ impl Ep<'_, '_, '_, '_, '_, '_, '_> {
     }
 
     /// Probe a comparing pair (`fi_compare_atomicvalid`). Observed on
-    /// 1.22.0 `tcp;ofi_rxm` for both i64 and u64: Cswap supported
-    /// (max_count 1018); every non-compare op is rejected in this
-    /// family.
+    /// 1.22.0 `tcp;ofi_rxm` (probes/atomic_ops_probe.c), identical in
+    /// shape on all four datatypes: Cswap supported (max_count 1018
+    /// on the 64-bit types, 2036 on the 32-bit ones); the probed
+    /// swap neighbours Cswap_ne (`FI_CSWAP_NE`) and Mswap
+    /// (`FI_MSWAP`) are also valid but unwrapped (no consumer); every
+    /// non-compare op is rejected in this family.
     pub fn compare_atomic_valid<T: AtomicElem>(&self, op: CompareAtomicOp) -> Result<usize, Error> {
         let mut count: usize = 0;
         // SAFETY: as for atomic_valid; fi_compare_atomicvalid only
@@ -367,35 +448,83 @@ mod tests {
     use crate::testing::with_rma_stack;
 
     /// The validity probes agree with the provider's own atomic tables:
-    /// the standard 8-byte integer pairs are supported (positive
-    /// checks only — which pairs a provider REJECTS is
-    /// provider-specific and asserted in the forced-provider
-    /// multi-process test, not here, where the provider is walked).
+    /// the standard 4- and 8-byte integer pairs of every WRAPPED op
+    /// are supported (positive checks only — which pairs a provider
+    /// REJECTS is provider-specific and asserted in the forced-provider
+    /// multi-process test and the committed probe, not here, where the
+    /// provider is walked).
     #[test]
     fn atomic_validity_matrix_positive() {
         with_rma_stack(|ep| {
-            let n = ep
-                .atomic_valid::<i64>(AtomicOp::Write)
-                .expect("provider without fi_atomic(i64, write) walked into the rma stack");
-            assert!(n >= 1, "max_count must admit count=1, got {n}");
+            for op in [
+                AtomicOp::Write,
+                AtomicOp::Add,
+                AtomicOp::Min,
+                AtomicOp::Max,
+                AtomicOp::Bor,
+                AtomicOp::Band,
+                AtomicOp::Bxor,
+            ] {
+                assert!(
+                    ep.atomic_valid::<i32>(op).expect("fi_atomic i32") >= 1,
+                    "atomic i32 {op:?}"
+                );
+                assert!(
+                    ep.atomic_valid::<u32>(op).expect("fi_atomic u32") >= 1,
+                    "atomic u32 {op:?}"
+                );
+                assert!(
+                    ep.atomic_valid::<i64>(op).expect("fi_atomic i64") >= 1,
+                    "atomic i64 {op:?}"
+                );
+                assert!(
+                    ep.atomic_valid::<u64>(op).expect("fi_atomic u64") >= 1,
+                    "atomic u64 {op:?}"
+                );
+            }
+            for op in [
+                FetchAtomicOp::Add,
+                FetchAtomicOp::Read,
+                FetchAtomicOp::Write,
+                FetchAtomicOp::Min,
+                FetchAtomicOp::Max,
+                FetchAtomicOp::Bor,
+                FetchAtomicOp::Band,
+                FetchAtomicOp::Bxor,
+            ] {
+                assert!(
+                    ep.fetch_atomic_valid::<i32>(op)
+                        .expect("fi_fetch_atomic i32")
+                        >= 1,
+                    "fetch i32 {op:?}"
+                );
+                assert!(
+                    ep.fetch_atomic_valid::<u32>(op)
+                        .expect("fi_fetch_atomic u32")
+                        >= 1,
+                    "fetch u32 {op:?}"
+                );
+                assert!(
+                    ep.fetch_atomic_valid::<i64>(op)
+                        .expect("fi_fetch_atomic i64")
+                        >= 1,
+                    "fetch i64 {op:?}"
+                );
+                assert!(
+                    ep.fetch_atomic_valid::<u64>(op)
+                        .expect("fi_fetch_atomic u64")
+                        >= 1,
+                    "fetch u64 {op:?}"
+                );
+            }
             assert!(
-                ep.atomic_valid::<i64>(AtomicOp::Add)
-                    .expect("fi_atomic i64/add")
+                ep.compare_atomic_valid::<i32>(CompareAtomicOp::Cswap)
+                    .expect("compare i32/cswap")
                     >= 1
             );
             assert!(
-                ep.atomic_valid::<u64>(AtomicOp::Add)
-                    .expect("fi_atomic u64/add")
-                    >= 1
-            );
-            assert!(
-                ep.fetch_atomic_valid::<i64>(FetchAtomicOp::Add)
-                    .expect("fetch i64/add")
-                    >= 1
-            );
-            assert!(
-                ep.fetch_atomic_valid::<u64>(FetchAtomicOp::Read)
-                    .expect("fetch u64/read")
+                ep.compare_atomic_valid::<u32>(CompareAtomicOp::Cswap)
+                    .expect("compare u32/cswap")
                     >= 1
             );
             assert!(
