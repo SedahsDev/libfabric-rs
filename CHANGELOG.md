@@ -35,10 +35,10 @@ libfabric 1.22.0, `tcp;ofi_rxm`:
   data ops rejected in the compare family (MIN/BOR probed as the
   representatives). Cross-family pairs stay unrepresentable in the
   per-family enums — that is the type-checking working.
-- **The logical ops** LOR/LAND/LXOR probed VALID on both data
-  families (trivially — same tables) and **not surfaced**: no
-  consumer. Same honest position as Epic 3's CSWAP_NE/MSWAP
-  remainder.
+- **The logical ops** LOR/LAND/LXOR and the product op PROD probed
+  VALID on both data families (trivially — same tables) and **not
+  surfaced**: no consumer. Same honest position as Epic 3's
+  CSWAP_NE/MSWAP remainder.
 
 ### Added
 
@@ -67,9 +67,15 @@ libfabric 1.22.0, `tcp;ofi_rxm`:
   BOR/BAND/BXOR u64 (legs 14–16), MIN/MAX i32 (legs 17–18) and
   BOR/BAND/BXOR u32 (legs 19–21) at 4-aligned offsets of the
   registered 64-byte target. PE1 asserts every fetched pre-op
-  value; PE0's `check_leg` asserts every new cell value; operands
-  are chosen so a no-op or a wrong op fails the value assert
-  (bitwise ops are commutative — the VALUE is pinned, not an order).
+  value; PE0's `check_leg` asserts every new cell value; a
+  count=1 Min/Max/Write result is always the cell (a no-op's
+  result) or the operand (Write's result), so those legs post
+  2-element vectors with one element on each side of the cell,
+  and the bitwise legs run on non-zero cells seeded by earlier
+  legs — every leg's expected values are then shared by no other
+  wrapped op in its family, and each leg's comment names the
+  wrong ops it rejects (bitwise ops are commutative — the VALUE is
+  pinned, not an order).
 
 ### Changed
 
@@ -77,15 +83,18 @@ libfabric 1.22.0, `tcp;ofi_rxm`:
   i32/i64/u32/u64 surface and the wrapped op set.
 - The Epic 3 matrix's "not surfaced, future work" sentence is now
   history: Min/Max, the bitwise ops and fetch Write ARE surfaced
-  (this PR), the LOR/LAND/LXOR remainder and compare's
-  CSWAP_NE/MSWAP stay unwrapped (probed valid, no consumer), and
-  the rejected remainder (swaps on the data families, ATOMIC_READ
-  on the plain atomic family) is unchanged and accurate.
+  (this PR). The probed-valid-but-unwrapped remainder is named,
+  not waved at: PROD and LOR/LAND/LXOR on the data families,
+  compare's CSWAP_NE/MSWAP, and the ordered compare swaps
+  CSWAP_LE/CSWAP_LT/CSWAP_GE/CSWAP_GT (recorded probed-valid in
+  Epic 3) — all no consumer. The rejected remainder (swaps on
+  the data families, ATOMIC_READ on the plain atomic family) is
+  unchanged and accurate.
 
 ### Gates
 
 - Beast (libfabric 1.22.0, default env): `cargo fmt --check`,
-  `cargo clippy --all-targets -D warnings`,
+  `cargo clippy --all-targets -- -D warnings`,
   `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`,
   `cargo test -- --test-threads=1` — 21 tests + 14 doctests green
   (doctest count unchanged: the compile_fail pins are threading
