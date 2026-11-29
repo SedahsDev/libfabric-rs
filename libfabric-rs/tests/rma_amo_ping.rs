@@ -835,7 +835,8 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             // Leg 14: atomic BOR u64 @24 — cell 0xC0FFEE (restored by
             // leg 13's fetch-write), operand 0x0F:
             // 0xC0FFEE | 0x0F = 0xC0FFEF. Rejects: Write stores 0x0F
-            // and Min keeps the cell 0xC0FFEE (both ≠ 0xC0FFEF); Max
+            // and Min gives 0x0F (min of cell and operand, both ≠
+            // 0xC0FFEF); Max
             // keeps 0xC0FFEE; Add gives 0xC0FFFD; Band gives 0x0E;
             // Bxor gives 0xC0FFE1.
             atomic_leg(
@@ -874,8 +875,9 @@ fn pe_main(role: u32) -> Result<(), Fail> {
 
             // Leg 16: atomic BXOR u64 @24 — cell 0xC000EF, operand
             // 0x000F000F: 0xC000EF ^ 0x000F000F = 0xCF00E0.
-            // Rejects: Write stores 0x000F000F and Min keeps the
-            // cell 0xC000EF (both ≠ 0xCF00E0); Max keeps 0xC000EF;
+            // Rejects: Write and Min both give 0x000F000F (the
+            // operand is the smaller element, both ≠ 0xCF00E0);
+            // Max keeps 0xC000EF;
             // Add gives 0xCF00FE; Bor gives 0xCF00EF; Band gives
             // 0x0F.
             atomic_leg(
@@ -943,7 +945,7 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             // leg reject the Write/Add/Max/Bxor mis-wires a zero
             // cell would let through. Rejects: Write and Max store
             // 0x0F0F; Read and a no-op keep 0x190, and so does Min;
-            // Add gives 0x109F; Band gives 0x010; Bxor gives 0x0E9F.
+            // Add gives 0x109F; Band gives 0x100; Bxor gives 0x0E9F.
             fetch_leg(
                 "PE1 fi_fetch_atomic(bor u32)",
                 &[0x0F0Fu32],
@@ -961,7 +963,7 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             // Leg 20: atomic BAND u32 @52 — cell 0x0F9F (leg 19's
             // result), operand 0xFF00: 0x0F9F & 0xFF00 = 0x0F00.
             // Rejects: Write and Max store 0xFF00; Min and a no-op
-            // keep 0x0F9F; Add gives 0x0E9F; Bor gives 0xFFF9; Bxor
+            // keep 0x0F9F; Add gives 0x10E9F; Bor gives 0xFF9F; Bxor
             // gives 0xF09F.
             atomic_leg(
                 "PE1 fi_atomic(band u32)",
@@ -983,7 +985,7 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             // value is 0xFFFFFFFB. Rejects: Write stores 0x1234 and
             // so does Min (the cell is the larger unsigned operand);
             // Read and a no-op keep 0xFFFFFFFB, and so does Max; Add
-            // gives 0x112F; Bor gives 0xFFFFFFFF (the cell is
+            // wraps to 0x122F; Bor gives 0xFFFFFFFF (the cell is
             // near-all-ones — only Bxor clears the operand bits);
             // Band gives 0x1230.
             fetch_leg(
@@ -1120,7 +1122,7 @@ fn check_leg(leg: u32, target: &[u64; 8]) {
         14 => assert_eq!(
             tb_u64(target, 3),
             0xC0FFEF,
-            "atomic bor leg (0xC0FFEE | 0x0F; Write/Min would give 0x0F/0xC0FFEE)"
+            "atomic bor leg (0xC0FFEE | 0x0F; Write and Min would both give 0x0F)"
         ),
         15 => assert_eq!(
             tb_u64(target, 3),
