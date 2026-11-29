@@ -5,10 +5,14 @@
 # A/B runbook for FI_SHIM_LTO (README: "LTO-ready shims").
 #
 # A = default shims (gcc, ELF objects).
-# B = LTO-ready shims (clang -flto -O3, LLVM bitcode) + the consumer-side
-#     link that makes cross-language inlining actually happen
-#     (RUSTFLAGS=-Clinker-plugin-lto=yes -Clinker=clang -Clink-arg=-flto
-#     and the bench crate's [profile.release] lto = "fat").
+# B = LTO-ready shims (clang -flto=full -O3, LLVM bitcode) + the consumer-side
+#     link that makes cross-language inlining actually happen:
+#     RUSTFLAGS='-Clinker-plugin-lto=yes -Clink-arg=-fuse-ld=lld'
+#     CARGO_PROFILE_RELEASE_LTO=fat — both passed in the env on the B build
+#     below (NO Cargo.toml in this repo sets lto). The linker must be lld
+#     (the LLVM linker that reads bitcode; passing -flto to the linker
+#     driver is NOT a substitute) and fat LTO must actually be on (the
+#     plugin default is thin).
 #
 # Discipline (charter: honest claims):
 #   * The two binaries are md5-summed BEFORE timing. Numbers count ONLY
@@ -16,16 +20,22 @@
 #     A/B.
 #   * Reps are INTERLEAVED (A,B,A,B,...) to cancel machine drift.
 #   * MEDIANS are compared, not means, not best-of.
-#   * Expected honest result on Beast's tcp;ofi_rxm (~9 µs/op): ~no delta —
+#   * Expected honest result on Beast's tcp;ofi_rxm (~4.3-5 µs/op:
+#     osu_latency 8B median 4.28 µs, osu_atomic ~5 µs/op at 0.209
+#     ops/µs — BENCHES.md): ~no delta —
 #     the ~1-3 ns per-op boundary removal is noise under the provider
 #     emulation gap. This is DISCLOSED here, not hidden: the verdict
 #     measurement belongs on CXI hardware (~1 µs ops, a few tenths of a
 #     percent), which Beast does not have.
 #
-# PREREQUISITE: clang on PATH (or CC=<clang>). Until it is installed this
-# script refuses to run — the FI_SHIM_LTO=1 build then fails loudly with
-# "cross-language LTO needs clang (LLVM bitcode); gcc cannot merge with
-# rustc" (that loud failure is the Beast-side test of the PR itself).
+# PREREQUISITE: clang on PATH (or CC=<clang>) — and the clang AND its lld
+# must match rustc -vV's LLVM version (Beast today: rustc 1.96.0 / LLVM
+# 22.1.2; Debian's apt clang is 19 — the rustc book's own table pairs
+# clang 19 with Rust 1.82-1.86 — and will NOT link this rustc's bitcode:
+# install a MATCHING clang, not `apt install clang`). Until it is installed
+# this script refuses to run — the FI_SHIM_LTO=1 build then fails loudly
+# with "cross-language LTO needs clang (LLVM bitcode); gcc cannot merge
+# with rustc" (that loud failure is the Beast-side test of the PR itself).
 #
 # Usage:  ./probes/lto_ab.sh <bench-binary-name> [reps]
 #         e.g. ./probes/lto_ab.sh osu_atomic 20
@@ -55,7 +65,8 @@ echo "== A: default shims (gcc) =="
 cargo build --release -p bench --bin "$BIN" --target-dir "$A_DIR"
 
 echo "== B: LTO-ready shims (clang bitcode) + consumer LTO link =="
-RUSTFLAGS='-Clinker-plugin-lto=yes -Clinker=clang -Clink-arg=-flto' \
+RUSTFLAGS='-Clinker-plugin-lto=yes -Clink-arg=-fuse-ld=lld' \
+    CARGO_PROFILE_RELEASE_LTO=fat \
     FI_SHIM_LTO=1 \
     cargo build --release -p bench --bin "$BIN" --target-dir "$B_DIR"
 
@@ -97,9 +108,9 @@ echo "== medians (the honest comparator) =="
 echo "A median: ${MED_A}s   (raw per-rep times + outputs: /tmp/lto-ab/a-*.txt)"
 echo "B median: ${MED_B}s   (raw per-rep times + outputs: /tmp/lto-ab/b-*.txt)"
 awk -v a="$MED_A" -v b="$MED_B" 'BEGIN{
+    if (a == 0 || b == 0) { print "median is zero — the runs did not execute; do not record numbers"; exit 1 }
     d=(b-a)/a*100;
     printf "delta: %+.2f%% (B vs A)\n", d;
-    if (a == 0 || b == 0) { print "median is zero — the runs did not execute; do not record numbers"; exit 1 }
 }'
 echo "Record the delta WITH the md5s above. Expected on tcp;ofi_rxm: ~no delta"
 echo "(disclosed); the verdict measurement belongs on CXI hardware."

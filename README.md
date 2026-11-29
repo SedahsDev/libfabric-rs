@@ -62,7 +62,7 @@ shim (`shim.c`: one extern wrapper per op, `extern fi_shim_*`). That
 reintroduces a call boundary the `static inline` keyword was there to
 remove. Cross-language LTO restores the **wrapper-boundary half** of the
 inline intent: with `FI_SHIM_LTO=1`, `fi-sys/build.rs` compiles
-`shim.c` with **clang `-flto -O3`** — LLVM bitcode — so a consumer that
+`shim.c` with **clang `-flto=full -O3`** — LLVM bitcode — so a consumer that
 links with linker-plugin LTO can inline the shim body into the Rust
 caller. What LTO does **not** touch:
 
@@ -86,24 +86,47 @@ The crate only makes the shims LTO-*ready*; the final link is a
 **consumer** setting (per the charter, no flags leak into the
 consumer's build). The verbatim recipe:
 
-```toml
-# consumer Cargo.toml — fat LTO so rustc's bitcode and the shim's
-# bitcode merge at the final link:
-[profile.release]
-lto = "fat"
+```bash
+RUSTFLAGS='-Clinker-plugin-lto=yes -Clink-arg=-fuse-ld=lld' \
+CARGO_PROFILE_RELEASE_LTO=fat \
+FI_SHIM_LTO=1 cargo build --release
 ```
 
-```bash
-RUSTFLAGS='-Clinker-plugin-lto=yes -Clinker=clang -Clink-arg=-flto' FI_SHIM_LTO=1 cargo build --release
-```
+Every piece is load-bearing, and none substitutes for another:
+
+- `-Clinker-plugin-lto=yes` — rustc emits LLVM bitcode and defers
+  codegen to the link, so it is the link (not rustc) that merges the
+  shim's bitcode into Rust callers.
+- `-Clink-arg=-fuse-ld=lld` — the linker must be **lld**, the LLVM
+  linker that reads bitcode; the rustc book's own link examples pass
+  exactly this, and passing `-flto` to the linker driver is NOT a
+  substitute (without an LLVM linker the bitcode cannot be read). No
+  `-Clinker=clang` is needed on a stock Rustup toolchain — collect2
+  resolves the toolchain's bundled `rust-lld`, which matches rustc's
+  LLVM by construction, and `-Clinker=clang` would throw that away.
+- `CARGO_PROFILE_RELEASE_LTO=fat` — fat LTO on the Rust side; the
+  plugin's default is thin. (`[profile.release] lto = "fat"` in the
+  consumer's Cargo.toml is the persistent equivalent — no Cargo.toml
+  in THIS repo sets `lto`; the env var keeps the recipe copy-pasteable.)
+- The shim side is `-flto=full` — clang documents bare `-flto` as full;
+  spelling the mode makes the match with the fat path obvious.
+
+**Version match (required):** the clang that compiles the shim — and
+its lld, wherever the link resolves lld from — must match `rustc -vV`'s
+LLVM version. On Beast today that is rustc 1.96.0 / LLVM 22.1.2;
+Debian's apt clang is 19 (the rustc book's own table pairs clang 19
+with Rust 1.82-1.86) and will NOT link this rustc's bitcode. "Install
+clang" must mean a **matching** clang — e.g. the llvm.org apt packages
+for LLVM 22, or point `CC` at one — not `apt install clang`.
 
 ### Expected magnitude (stated honestly)
 
 - The win is the removal of one extern-call + PLT/GOT boundary per op:
   **~1-3 ns**.
-- On `tcp;ofi_rxm` at **~9 µs/op** (see `BENCHES.md`) that is
-  unmeasurable noise — the gap there is provider emulation, not the
-  wrapper boundary.
+- On `tcp;ofi_rxm` at **~4.3 µs/op** (`osu_latency` 8 B median
+  half-RTT, `BENCHES.md`; `osu_atomic` runs ~5 µs/op at 0.209 ops/µs)
+  that is unmeasurable noise — the gap there is provider emulation,
+  not the wrapper boundary.
 - On hardware providers (CXI) with **~1 µs ops** it is a few tenths of
   a percent.
 - The **fat-LTO-across-Rust-crates** win (+19% measured on `gups` in
