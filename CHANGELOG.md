@@ -1,5 +1,97 @@
 # Changelog
 
+## v0.1.0-dev — Atomic ops surface PR: bitwise + Min/Max AMOs, fetch swap, 32-bit datatypes
+
+A surface-extension PR, not a redesign: **no new shims** —
+`fi_atomic`/`fi_fetch_atomic` and the three `fi_*_atomicvalid`
+inlines were already wrapped in Epic 3; only the typed enum
+members and the `AtomicElem` datatype surface grow, to the exact
+shape the committed probe validates. **The consumer is the
+openshmem-rs transport backend**: it needs the bitwise AMOs
+(BOR/BAND/BXOR), Min/Max and the fetch-family swap (WRITE), and
+needs them on **32-bit** cells for 32-bit AMOs. This is why the
+Epic 3 "not surfaced, future work" entries flip: a consumer exists
+now.
+
+### The probe first (`probes/atomic_ops_probe.c`, committed)
+
+Standalone gcc probe (build/run line in its header), bootstrapping
+through the same caps-hinted `FI_RMA|FI_ATOMICS` getinfo route the
+tests use, endpoint built from the caps-advertised record, printing
+every (datatype, op) cell of all THREE validity families on FOUR
+datatypes. Every cell below is that probe's output on Beast,
+libfabric 1.22.0, `tcp;ofi_rxm`:
+
+- **The 32-bit answer (decision-critical): VALID.** `FI_INT32` and
+  `FI_UINT32` answer exactly like the 8-byte types — atomic family
+  Write/Add/Min/Max/Bor/Band/Bxor all `rc = 0`, max_count **4072**
+  (vs 2036 on the 8-byte types); fetch family those PLUS
+  `FI_ATOMIC_READ` (4072); compare family CSWAP/CSWAP_NE/MSWAP
+  **2036** (vs 1018 on the 8-byte types). openshmem-rs 32-bit AMOs
+  are therefore **wrapped, not skipped**.
+- **Cross-family rejections, identical on all four datatypes:**
+  `FI_ATOMIC_READ` rejected in the plain atomic family, `FI_CSWAP`
+  rejected in BOTH data families (`-FI_EOPNOTSUPP`, −95), and the
+  data ops rejected in the compare family (MIN/BOR probed as the
+  representatives). Cross-family pairs stay unrepresentable in the
+  per-family enums — that is the type-checking working.
+- **The logical ops** LOR/LAND/LXOR probed VALID on both data
+  families (trivially — same tables) and **not surfaced**: no
+  consumer. Same honest position as Epic 3's CSWAP_NE/MSWAP
+  remainder.
+
+### Added
+
+- **`AtomicElem` grows: `i32` (`FI_INT32`), `u32` (`FI_UINT32`)** —
+  sealed like the 8-byte pair, so no third-party type can fabricate
+  a datatype. All three family wrappers and probes take them;
+  the 32-bit validity cells above are the evidence.
+- **`AtomicOp` grows: `Min`, `Max`, `Bor`, `Band`, `Bxor`** (raw
+  ops FI_MIN/FI_MAX/FI_BOR/FI_BAND/FI_BXOR). Operand semantics per
+  fi_atomic.3 stated on the enum: the remote cell becomes
+  `cell OP operand`; the bitwise forms are commutative, so no
+  operand order is observable — the tests assert VALUES, never
+  order.
+- **`FetchAtomicOp` grows: `Write`** (FI_ATOMIC_WRITE in the FETCH
+  family — the plain swap: cell ← operand, old value returned; the
+  openshmem-rs fetch-swap), **plus `Min`/`Max`/`Bor`/`Band`/`Bxor`**
+  (fetching forms of the same raw ops).
+- **Unit test growth**: `atomic_validity_matrix_positive` now walks
+  every wrapped (datatype, op) pair — 7 atomic + 8 fetch ops on all
+  four datatypes plus the 4 compare Cswap cells — positive checks
+  only (rejections are the forced-provider test's and the probe's
+  territory).
+- **`tests/rma_amo_ping.rs` legs 9–21**: 13 new strict-ping-pong
+  legs driving the growth on both sides of the wire — MIN/MAX on
+  atomic and fetch i64 (legs 9–12), fetch WRITE i64 (leg 13),
+  BOR/BAND/BXOR u64 (legs 14–16), MIN/MAX i32 (legs 17–18) and
+  BOR/BAND/BXOR u32 (legs 19–21) at 4-aligned offsets of the
+  registered 64-byte target. PE1 asserts every fetched pre-op
+  value; PE0's `check_leg` asserts every new cell value; operands
+  are chosen so a no-op or a wrong op fails the value assert
+  (bitwise ops are commutative — the VALUE is pinned, not an order).
+
+### Changed
+
+- `README.md` surface table: the atomics row names the
+  i32/i64/u32/u64 surface and the wrapped op set.
+- The Epic 3 matrix's "not surfaced, future work" sentence is now
+  history: Min/Max, the bitwise ops and fetch Write ARE surfaced
+  (this PR), the LOR/LAND/LXOR remainder and compare's
+  CSWAP_NE/MSWAP stay unwrapped (probed valid, no consumer), and
+  the rejected remainder (swaps on the data families, ATOMIC_READ
+  on the plain atomic family) is unchanged and accurate.
+
+### Gates
+
+- Beast (libfabric 1.22.0, default env): `cargo fmt --check`,
+  `cargo clippy --all-targets -D warnings`,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`,
+  `cargo test -- --test-threads=1` — 21 tests + 14 doctests green
+  (doctest count unchanged: the compile_fail pins are threading
+  pins on handles; no doctest enumerates the atomic enums).
+- CI green on the PR head (see the PR checks).
+
 ## v0.1.0-dev — Epic 6 PR: OSU-style microbenchmarks (both arches, numbers in-tree)
 
 ### Added
