@@ -1,5 +1,74 @@
 # Changelog
 
+## v0.1.0-dev — LTO-ready shims PR: FI_SHIM_LTO opt-in cross-language LTO
+
+**LTO-ready, opt-in, target-verified — the Beast A/B is pending the
+clang install.** Beast has gcc only; until clang arrives, the
+`FI_SHIM_LTO=1` build fails loudly at the clang probe (that failure is
+the Beast-side test of the opt-in path, captured verbatim in the PR
+body). Everything the crate can measure on Beast is measured; the
+performance verdict belongs to the post-clang A/B runbook and,
+ultimately, to CXI hardware.
+
+### Added
+
+- **`fi-sys/build.rs`: the `FI_SHIM_LTO=1` opt-in.** When set, the shim
+  is compiled for cross-language LTO: a clang (probed explicitly — `CC`
+  first, then `clang` on PATH) compiles `shim.c` with `-flto -O3`, so
+  the artifact is LLVM bitcode and a consumer linking with
+  linker-plugin LTO can inline the shim body into the Rust caller —
+  restoring the wrapper-boundary half of libfabric's `static inline`
+  intent. The ops-table indirect dispatch remains (libfabric design:
+  provider selected at runtime). Cargo's `OPT_LEVEL` is honored through
+  `cc` exactly as on the default path (cc scrapes it from the env; the
+  explicit `-O3` follows it — the LTO path is always optimized).
+- **The loud clang requirement.** If only gcc is found, the build panics
+  with `cross-language LTO needs clang (LLVM bitcode); gcc cannot merge
+  with rustc` and names what was probed — no silent gcc fallback (a
+  gcc-built shim is ELF machine code; the consumer's final link could
+  not inline it, and the "LTO build" would be a lie).
+- **The consumer build-note.** The LTO path prints a `cargo:warning`
+  stating the consumer still needs
+  `RUSTFLAGS='-Clinker-plugin-lto=yes -Clinker=clang -Clink-arg=-flto'`
+  plus `[profile.release] lto = "fat"` for the final link to actually
+  inline the shims.
+- **README "LTO-ready shims" section**: the what (bindgen cannot
+  translate static-inline; LTO restores the wrapper-boundary half; the
+  ops-table indirect dispatch stays), the verbatim consumer recipe,
+  and the honest magnitude: ~1-3 ns per op boundary — unmeasurable
+  noise on `tcp;ofi_rxm` at ~9 µs/op (the gap is provider emulation),
+  a few tenths of a percent on hardware providers (CXI) with ~1 µs
+  ops. Notes that the fat-LTO-across-Rust-crates win (+19% measured at
+  `gups` in the earlier campaign) is already available to any consumer
+  via `lto = "fat"` regardless of this PR.
+- **A/B runbook (`probes/lto_ab.sh`, committed + referenced from the
+  README)**: two `--target-dir`s (A = default gcc shims, B =
+  `FI_SHIM_LTO=1` + the consumer LTO link), md5 of both binaries
+  BEFORE timing (numbers only count when the md5s differ — identical
+  md5 means the same binary, not an A/B), interleaved reps, medians.
+  Expected honest result on `tcp;ofi_rxm`: ~no delta, DISCLOSED as such
+  in the script and the README — the verdict measurement belongs on
+  CXI hardware.
+
+### Unchanged (by construction)
+
+- **Default path: byte-identical compiler flags.** No env, same
+  `cc::Build` flags as before; CI never sets `FI_SHIM_LTO` (Tier 0 /
+  MSRV / Tier 1 images have no clang) — the LTO path is opt-in and not
+  exercised by CI, so the default-path CI jobs are unaffected.
+
+### Gates
+
+- Beast (default env): `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`,
+  `cargo test -- --test-threads=1` — all green (counts unchanged from
+  main); `bash -n probes/lto_ab.sh` clean; `cargo build --offline`
+  green.
+- Beast (`FI_SHIM_LTO=1`): the build fails LOUDLY at the clang probe
+  with the required message — expected and captured as evidence in the
+  PR body.
+
 ## v0.1.0-dev — CXI portability PR: FI_MR_ENDPOINT negotiation + endpoint-bound MRs
 
 The Slingshot portability PR: everything a `cxi`-provider domain
