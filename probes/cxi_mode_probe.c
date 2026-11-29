@@ -21,7 +21,7 @@
  *   gcc -w probes/cxi_mode_probe.c -I$FI_PREFIX/include \
  *       -L$FI_PREFIX/lib -lfabric -o /tmp/cxi_mode_probe
  *   LD_LIBRARY_PATH=$FI_PREFIX/lib /tmp/cxi_mode_probe            # default: cxi
- *   LD_LIBRARY_PATH=$FI_PREFIX/lib /tmp/cxi_mode_probe tcp;ofi_rxm
+ *   LD_LIBRARY_PATH=$FI_PREFIX/lib /tmp/cxi_mode_probe 'tcp;ofi_rxm'
  *
  * What it prints per provider record (the first record the provider
  * spec matches), in order:
@@ -105,7 +105,15 @@ static void decode_mr_mode(int m, char *buf, size_t sz)
     if (p > buf && *(p - 1) == '|')
         *(p - 1) = '\0';
     else
-        snprintf(p, sz - (p - buf), "0x%x", m); /* unknown bits, never dropped */
+        snprintf(p, sz - (p - buf), "0x%x", m); /* all-unknown value */
+    /* residual unknown bits are appended after the named ones, never
+     * dropped: a value with named AND unknown bits prints both. */
+    unsigned known = FI_MR_LOCAL | FI_MR_RAW | FI_MR_VIRT_ADDR |
+        FI_MR_ALLOCATED | FI_MR_PROV_KEY | FI_MR_MMU_NOTIFY |
+        FI_MR_RMA_EVENT | FI_MR_ENDPOINT | FI_MR_HMEM | FI_MR_COLLECTIVE;
+    unsigned unk = m & ~known;
+    if (unk && p > buf)
+        snprintf(p, sz - (p - buf), "|0x%x", unk);
 }
 
 static const char *ep_type_name(enum fi_ep_type t)
