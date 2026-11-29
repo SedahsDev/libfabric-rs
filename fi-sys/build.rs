@@ -215,8 +215,12 @@ fn find_clang_for_lto() -> String {
     let mut report = String::new();
     if let Ok(cc) = env::var("CC") {
         if !cc.is_empty() {
-            match probe_compiler(&cc) {
-                CompilerProbe::Clang => return cc,
+            // CC may carry arguments ("clang -mavx2"); only the first
+            // token is the compiler, and shim.compiler() takes a path,
+            // not a command line — return the SPLIT token.
+            let cc_path = cc.split_whitespace().next().unwrap_or(&cc).to_string();
+            match probe_compiler(&cc_path) {
+                CompilerProbe::Clang => return cc_path,
                 CompilerProbe::Other(v) => {
                     report.push_str(&format!("CC={cc:?} is not clang ({v}); "));
                 }
@@ -241,7 +245,11 @@ fn find_clang_for_lto() -> String {
          with rustc — refusing to fall back to gcc (a gcc-built shim is \
          ELF machine code, and the consumer's linker-plugin LTO could not \
          inline it). Unset FI_SHIM_LTO for the default build, or install \
-         clang / point CC at a clang."
+         a MATCHING clang / point CC at one: the clang AND its lld must \
+         match rustc -vV's LLVM version (Beast today: rustc 1.96.0 / \
+         LLVM 22.1.2; Debian's apt clang is 19 — the rustc book's own \
+         table pairs clang 19 with Rust 1.82-1.86 — and will NOT link \
+         this rustc's bitcode)."
     );
 }
 
@@ -274,20 +282,26 @@ fn main() {
     shim.file("shim.c").include(&include_dir);
     if env::var("FI_SHIM_LTO").as_deref() == Ok("1") {
         // Opt-in cross-language LTO: compile the shim as LLVM bitcode
-        // (clang -flto -O3) so a consumer linking with linker-plugin LTO
-        // can inline the shim body into the Rust caller. gcc cannot do
+        // (clang -flto=full -O3) so a consumer linking with linker-plugin
+        // LTO can inline the shim body into the Rust caller. gcc cannot do
         // this — gcc emits machine code, and rustc's linker-plugin LTO
         // only merges bitcode — hence the LOUD clang requirement
         // (find_clang_for_lto refuses to fall back to gcc).
         let clang = find_clang_for_lto();
-        shim.compiler(&clang).flag("-flto").flag("-O3");
+        shim.compiler(&clang).flag("-flto=full").flag("-O3");
         println!(
             "cargo:warning=FI_SHIM_LTO=1: shim.c compiled as LLVM bitcode \
-             ({clang} -flto -O3). The CONSUMER still needs the final link \
-             to be LTO for the shims to actually inline: \
-             RUSTFLAGS='-Clinker-plugin-lto=yes -Clinker=clang \
-             -Clink-arg=-flto' plus [profile.release] lto = \"fat\" in the \
-             consumer's Cargo.toml (see README, 'LTO-ready shims')."
+             ({clang} -flto=full -O3). The CONSUMER still needs the final \
+             link to be LTO for the shims to actually inline: \
+             RUSTFLAGS='-Clinker-plugin-lto=yes -Clink-arg=-fuse-ld=lld' \
+             CARGO_PROFILE_RELEASE_LTO=fat — the linker must be lld (the \
+             LLVM linker that reads bitcode; passing -flto to the linker \
+             driver is NOT a substitute) and fat LTO must actually be on \
+             (the plugin default is thin). The clang AND its lld must \
+             match rustc -vV's LLVM (Beast today: rustc 1.96.0 / LLVM \
+             22.1.2; Debian's apt clang is 19 — the rustc book's own table \
+             pairs clang 19 with Rust 1.82-1.86 — and will NOT link this \
+             rustc's bitcode). See README, 'LTO-ready shims'."
         );
     } else {
         // Default path: byte-identical flags to before this env existed.

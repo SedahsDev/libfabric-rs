@@ -14,7 +14,7 @@ ultimately, to CXI hardware.
 
 - **`fi-sys/build.rs`: the `FI_SHIM_LTO=1` opt-in.** When set, the shim
   is compiled for cross-language LTO: a clang (probed explicitly — `CC`
-  first, then `clang` on PATH) compiles `shim.c` with `-flto -O3`, so
+  first, then `clang` on PATH) compiles `shim.c` with `-flto=full -O3`, so
   the artifact is LLVM bitcode and a consumer linking with
   linker-plugin LTO can inline the shim body into the Rust caller —
   restoring the wrapper-boundary half of libfabric's `static inline`
@@ -29,14 +29,26 @@ ultimately, to CXI hardware.
   not inline it, and the "LTO build" would be a lie).
 - **The consumer build-note.** The LTO path prints a `cargo:warning`
   stating the consumer still needs
-  `RUSTFLAGS='-Clinker-plugin-lto=yes -Clinker=clang -Clink-arg=-flto'`
-  plus `[profile.release] lto = "fat"` for the final link to actually
-  inline the shims.
+  `RUSTFLAGS='-Clinker-plugin-lto=yes -Clink-arg=-fuse-ld=lld'` plus
+  `CARGO_PROFILE_RELEASE_LTO=fat` (no Cargo.toml in this repo sets
+  `lto`; the plugin default is thin) for the final link to actually
+  inline the shims: the linker must be lld — the LLVM linker that
+  reads bitcode; passing `-flto` to the linker driver is NOT a
+  substitute — and fat LTO must really be on.
+- **The version-match disclosure.** Everywhere the recipe appears
+  (README, the `cargo:warning`, this file, `probes/lto_ab.sh`) and in
+  the build.rs panic it says WHICH clang: the clang AND its lld must
+  match `rustc -vV`'s LLVM version (Beast today: rustc 1.96.0 /
+  LLVM 22.1.2; Debian's apt clang is 19 — the rustc book's own table
+  pairs clang 19 with Rust 1.82-1.86 — and will NOT link this rustc's
+  bitcode).
 - **README "LTO-ready shims" section**: the what (bindgen cannot
   translate static-inline; LTO restores the wrapper-boundary half; the
   ops-table indirect dispatch stays), the verbatim consumer recipe,
   and the honest magnitude: ~1-3 ns per op boundary — unmeasurable
-  noise on `tcp;ofi_rxm` at ~9 µs/op (the gap is provider emulation),
+  noise on `tcp;ofi_rxm` at ~4.3 µs/op (`osu_latency` 8 B median
+  half-RTT, `BENCHES.md`; `osu_atomic` ~5 µs/op at 0.209 ops/µs — the
+  gap is provider emulation),
   a few tenths of a percent on hardware providers (CXI) with ~1 µs
   ops. Notes that the fat-LTO-across-Rust-crates win (+19% measured at
   `gups` in the earlier campaign) is already available to any consumer
