@@ -53,7 +53,13 @@
 //!    i32 (legs 17–18) plus BOR/BAND/BXOR u32 (legs 19–21). Operand
 //!    semantics per fi_atomic.3: every op is `cell OP operand`; the
 //!    bitwise ops are commutative, so the asserts pin VALUES, never
-//!    operand order.
+//!    operand order. Discrimination: a count=1 Min/Max/Write result is
+//!    always either the cell (a no-op's result) or the operand
+//!    (Write's result), so those legs post 2-ELEMENT vectors with one
+//!    element on each side of the cell; the single-element bitwise
+//!    legs run on non-zero cells seeded by earlier legs; every leg's
+//!    expected values are then shared by NO other wrapped op in its
+//!    family — each leg's comment names the wrong ops it rejects.
 //!
 //! Addressing honesty (fi_mr.3): tcp;ofi_rxm 1.22.0 reports mr_mode 0
 //! — no FI_MR_VIRT_ADDR, no FI_MR_PROV_KEY — so the peer addresses the
@@ -698,16 +704,31 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             // Legs 9–21: the surfaced-op growth (new enum members and
             // the 32-bit AtomicElem types). Every op is
             // `cell OP operand` per fi_atomic.3; the fetched old
-            // value is asserted HERE, the new cell value by PE0's
-            // check_leg after the ack. The legs choose operands so a
-            // no-op or a wrong op would fail the value assert (the
-            // bitwise ops are commutative — only the VALUE is
-            // pinned, never an operand order).
+            // values are asserted in fetch_leg, the new cell values
+            // by PE0's check_leg after the ack. A count=1
+            // Min/Max/Write leg can never discriminate its op: the
+            // result is always either the cell (a no-op's result) or
+            // the operand (Write's result). So the Min/Max/Write
+            // legs post 2-ELEMENT vectors with one element on each
+            // side of the cell, and the single-element bitwise legs
+            // run on non-zero cells seeded by earlier legs (leg 13's
+            // fetch-write restores slot 3 to 0xC0FFEE for legs
+            // 14–16; leg 18 seeds the u32 cells legs 19–21 hit — the
+            // same trick leg 6's cswap played for the old u64 legs).
+            // Each leg's comment names the wrong wrapped ops its
+            // asserts reject (the bitwise ops are commutative — only
+            // the VALUE is pinned, never an operand order).
 
-            // Leg 9: atomic MIN i64 @16 — cell 999, operand 500 → 500.
+            // Leg 9: atomic MIN i64 @16, 2 elements (slots 2 and 3)
+            // — cells [999, 0xC0FFEE], operands [5000, 7_000_000]:
+            // min = [min(999,5000), min(0xC0FFEE,7_000_000)]
+            // = [999, 7_000_000]. Rejects: Write/Add/Max/Bor/Band/Bxor
+            // all move element 0 (5000/5999/5000/5103/896/4207 ≠ 999);
+            // a no-op keeps 999 on element 0 but leaves 0xC0FFEE on
+            // element 1 (7_000_000 expected).
             atomic_leg(
                 "PE1 fi_atomic(min i64)",
-                500i64,
+                &[5000i64, 7_000_000],
                 AtomicOp::Min,
                 &ep,
                 &tx,
@@ -718,11 +739,19 @@ fn pe_main(role: u32) -> Result<(), Fail> {
                 op_ctx_ptr,
             )?;
 
-            // Leg 10: fetch MAX i64 @16 — cell 500, operand 900 → 900;
-            // the fetched old value is the 500 leg 9 left.
-            let old = fetch_leg(
+            // Leg 10: fetch MAX i64 @16, 2 elements — cells
+            // [999, 7_000_000], operands [500, 8_000_000]:
+            // max = [max(999,500), max(7_000_000,8_000_000)]
+            // = [999, 8_000_000]; the fetched old vector is
+            // [999, 7_000_000]. Rejects: Write stores 500 on
+            // element 0 (Max keeps the cell 999); Read and a no-op
+            // leave 7_000_000 on element 1 (8_000_000 expected); Min
+            // gives [500, 7_000_000]; Add/Bor/Band/Bxor give
+            // 1499/1015/484/531 on element 0.
+            fetch_leg(
                 "PE1 fi_fetch_atomic(max i64)",
-                900i64,
+                &[500i64, 8_000_000],
+                &[999i64, 7_000_000],
                 FetchAtomicOp::Max,
                 &ep,
                 &tx,
@@ -732,12 +761,21 @@ fn pe_main(role: u32) -> Result<(), Fail> {
                 key,
                 op_ctx_ptr,
             )?;
-            assert_eq!(old, 500, "fetch max must return the pre-op value");
 
-            // Leg 11: atomic MAX i64 @16 — cell 900, operand 950 → 950.
+            // Leg 11: atomic MAX i64 @16, 2 elements — cells
+            // [999, 8_000_000], operands [500, 9_000_000]:
+            // max = [max(999,500), max(8_000_000,9_000_000)]
+            // = [999, 9_000_000]. Rejects: Write stores 500 on
+            // element 0; a no-op keeps 8_000_000 on element 1
+            // (9_000_000 expected); Min gives [500, 8_000_000]; Add
+            // gives 1499 on element 0; and the bitwise mis-wires
+            // differ on element 0 too — Bor gives 999|500 = 1015,
+            // Band 484, Bxor 531, so Bor no longer coincides with Max
+            // the way a one-element 900-vs-950 pattern would (there
+            // max == bor == the operand).
             atomic_leg(
                 "PE1 fi_atomic(max i64)",
-                950i64,
+                &[500i64, 9_000_000],
                 AtomicOp::Max,
                 &ep,
                 &tx,
@@ -748,10 +786,19 @@ fn pe_main(role: u32) -> Result<(), Fail> {
                 op_ctx_ptr,
             )?;
 
-            // Leg 12: fetch MIN i64 @16 — cell 950, operand 901 → 901.
-            let old = fetch_leg(
+            // Leg 12: fetch MIN i64 @16, 2 elements — cells
+            // [999, 9_000_000], operands [4000, 8_500_000]:
+            // min = [min(999,4000), min(9_000_000,8_500_000)]
+            // = [999, 8_500_000]; the fetched old vector is
+            // [999, 9_000_000]. Rejects: Write stores 4000 on
+            // element 0 (Min keeps the cell 999); Read and a no-op
+            // leave 9_000_000 on element 1 (8_500_000 expected); Max
+            // gives [4000, 9_000_000]; Add/Bor/Band/Bxor give
+            // 4999/4071/928/3143 on element 0.
+            fetch_leg(
                 "PE1 fi_fetch_atomic(min i64)",
-                901i64,
+                &[4000i64, 8_500_000],
+                &[999i64, 9_000_000],
                 FetchAtomicOp::Min,
                 &ep,
                 &tx,
@@ -761,13 +808,20 @@ fn pe_main(role: u32) -> Result<(), Fail> {
                 key,
                 op_ctx_ptr,
             )?;
-            assert_eq!(old, 950, "fetch min must return the pre-op value");
 
-            // Leg 13: fetch WRITE i64 @16 — the swap: cell ← 0x1234,
-            // old 901 fetched back.
-            let old = fetch_leg(
+            // Leg 13: fetch WRITE i64 @16, 2 elements — cells
+            // [999, 8_500_000], operands [700, 0xC0FFEE]: write =
+            // [700, 0xC0FFEE]; the fetched old vector is
+            // [999, 8_500_000]. Element 1 restores slot 3 to
+            // 0xC0FFEE — the non-zero cell legs 14–16 bitwise-run on.
+            // Rejects: Max keeps 999 on element 0 (Write stores 700);
+            // Min keeps 8_500_000 on element 1 (Write stores
+            // 0xC0FFEE); Read and a no-op leave [999, 8_500_000];
+            // Add/Bor/Band/Bxor give 1699/1023/676/347 on element 0.
+            fetch_leg(
                 "PE1 fi_fetch_atomic(write i64)",
-                0x1234i64,
+                &[700i64, 0xC0FFEE],
+                &[999i64, 8_500_000],
                 FetchAtomicOp::Write,
                 &ep,
                 &tx,
@@ -777,13 +831,16 @@ fn pe_main(role: u32) -> Result<(), Fail> {
                 key,
                 op_ctx_ptr,
             )?;
-            assert_eq!(old, 901, "fetch write must return the pre-op value");
 
-            // Leg 14: atomic BOR u64 @24 — cell 0xC0FFEE, operand
-            // 0x0F → 0xC0FFEE | 0x0F = 0xC0FFEF.
+            // Leg 14: atomic BOR u64 @24 — cell 0xC0FFEE (restored by
+            // leg 13's fetch-write), operand 0x0F:
+            // 0xC0FFEE | 0x0F = 0xC0FFEF. Rejects: Write stores 0x0F
+            // and Min keeps the cell 0xC0FFEE (both ≠ 0xC0FFEF); Max
+            // keeps 0xC0FFEE; Add gives 0xC0FFFD; Band gives 0x0E;
+            // Bxor gives 0xC0FFE1.
             atomic_leg(
                 "PE1 fi_atomic(bor u64)",
-                0x0000000Fu64,
+                &[0x0000000Fu64],
                 AtomicOp::Bor,
                 &ep,
                 &tx,
@@ -795,10 +852,16 @@ fn pe_main(role: u32) -> Result<(), Fail> {
             )?;
 
             // Leg 15: fetch BAND u64 @24 — cell 0xC0FFEF, operand
-            // 0xFFFF00FF → 0xC0FFEF & 0xFFFF00FF = 0xC000EF.
-            let old = fetch_leg(
+            // 0xFFFF00FF: 0xC0FFEF & 0xFFFF00FF = 0xC000EF; the
+            // fetched old value is 0xC0FFEF. Rejects: Write and Max
+            // store 0xFFFF00FF; Read and a no-op keep 0xC0FFEF, and
+            // so does Min (the cell is the smaller operand); Add
+            // gives 0x1_00C0_00EE; Bor gives 0xFFFFFFFF; Bxor gives
+            // 0xFF3FFF10 — all ≠ 0xC000EF.
+            fetch_leg(
                 "PE1 fi_fetch_atomic(band u64)",
-                0xFFFF00FFu64,
+                &[0xFFFF00FFu64],
+                &[0xC0FFEFu64],
                 FetchAtomicOp::Band,
                 &ep,
                 &tx,
@@ -808,13 +871,16 @@ fn pe_main(role: u32) -> Result<(), Fail> {
                 key,
                 op_ctx_ptr,
             )?;
-            assert_eq!(old, 0xC0FFEF, "fetch band must return the pre-op value");
 
             // Leg 16: atomic BXOR u64 @24 — cell 0xC000EF, operand
-            // 0x000F000F → 0xC000EF ^ 0x000F000F = 0xCF00E0.
+            // 0x000F000F: 0xC000EF ^ 0x000F000F = 0xCF00E0.
+            // Rejects: Write stores 0x000F000F and Min keeps the
+            // cell 0xC000EF (both ≠ 0xCF00E0); Max keeps 0xC000EF;
+            // Add gives 0xCF00FE; Bor gives 0xCF00EF; Band gives
+            // 0x0F.
             atomic_leg(
                 "PE1 fi_atomic(bxor u64)",
-                0x000F000Fu64,
+                &[0x000F000Fu64],
                 AtomicOp::Bxor,
                 &ep,
                 &tx,
@@ -825,75 +891,64 @@ fn pe_main(role: u32) -> Result<(), Fail> {
                 op_ctx_ptr,
             )?;
 
-            // Leg 17: atomic MIN i32 @40 — cell 0, operand -5 → -5
-            // (the first 32-bit datatype leg; the cell is the low
-            // half of u64 slot 5).
+            // Leg 17: atomic MIN i32 @48, 2 elements (the halves of
+            // slot 6 — the first 32-bit datatype leg; both cells are
+            // still 0) — operands [-5, 300]:
+            // min = [min(0,-5), min(0,300)] = [-5, 0]. Rejects: on a
+            // zero cell Write/Add/Bor/Bxor all coincide at the
+            // operand [-5, 300], so element 1 alone splits them
+            // from Min (0 expected there); Max gives [0, 300]; Band
+            // and a no-op leave [0, 0] — element 0 splits those.
             atomic_leg(
                 "PE1 fi_atomic(min i32)",
-                -5i32,
+                &[-5i32, 300],
                 AtomicOp::Min,
                 &ep,
                 &tx,
                 &rx,
                 &mut leg_io,
-                40,
+                48,
                 key,
                 op_ctx_ptr,
             )?;
 
-            // Leg 18: fetch MAX i32 @44 — cell 0 (the high half of
-            // slot 5), operand 3 → 3, old 0 fetched.
-            let old = fetch_leg(
+            // Leg 18: fetch MAX i32 @48, 2 elements — cells [-5, 0]
+            // (leg 17's result), operands [-9, 400]:
+            // max = [max(-5,-9), max(0,400)] = [-5, 400]; the
+            // fetched old vector is [-5, 0]. The results seed the
+            // non-zero u32 cells legs 19–21 run on (0xFFFFFFFB at
+            // offset 48, 0x190 at offset 52). Rejects: Write stores
+            // -9 on element 0 (Max keeps the cell -5); Read and a
+            // no-op leave 0 on element 1 (400 expected); Min gives
+            // [-9, 0]; Add gives [-14, 400]; Bor/Band/Bxor give
+            // -1/-13/12 on element 0.
+            fetch_leg(
                 "PE1 fi_fetch_atomic(max i32)",
-                3i32,
+                &[-9i32, 400],
+                &[-5i32, 0],
                 FetchAtomicOp::Max,
                 &ep,
                 &tx,
                 &rx,
                 &mut leg_io,
-                44,
+                48,
                 key,
                 op_ctx_ptr,
             )?;
-            assert_eq!(old, 0, "fetch max i32 must return the pre-op value");
 
-            // Leg 19: fetch BOR u32 @48 — cell 0 (low half of slot 6),
-            // operand 0x55 → 0x55, old 0 fetched.
-            let old = fetch_leg(
+            // Leg 19: fetch BOR u32 @52 — cell 0x190 (400, leg 18's
+            // element 1 read as the u32 datatype), operand 0x0F0F:
+            // 0x190 | 0x0F0F = 0x0F9F; the fetched old value is
+            // 0x190 — the non-zero cell is what makes the fetch-Bor
+            // leg reject the Write/Add/Max/Bxor mis-wires a zero
+            // cell would let through. Rejects: Write and Max store
+            // 0x0F0F; Read and a no-op keep 0x190, and so does Min;
+            // Add gives 0x109F; Band gives 0x010; Bxor gives 0x0E9F.
+            fetch_leg(
                 "PE1 fi_fetch_atomic(bor u32)",
-                0x55u32,
+                &[0x0F0Fu32],
+                &[0x190u32],
                 FetchAtomicOp::Bor,
-                &ep,
-                &tx,
-                &rx,
-                &mut leg_io,
-                48,
-                key,
-                op_ctx_ptr,
-            )?;
-            assert_eq!(old, 0, "fetch bor u32 must return the pre-op value");
-
-            // Leg 20: atomic BAND u32 @48 — cell 0x55, operand
-            // 0x0F0F → 0x55 & 0x0F0F = 0x05.
-            atomic_leg(
-                "PE1 fi_atomic(band u32)",
-                0x0F0Fu32,
-                AtomicOp::Band,
-                &ep,
-                &tx,
-                &rx,
-                &mut leg_io,
-                48,
-                key,
-                op_ctx_ptr,
-            )?;
-
-            // Leg 21 (last): fetch BXOR u32 @52 — cell 0 (the high
-            // half of slot 6), operand 0x1234 → 0x1234, old 0 fetched.
-            let old = fetch_leg(
-                "PE1 fi_fetch_atomic(bxor u32)",
-                0x1234u32,
-                FetchAtomicOp::Bxor,
                 &ep,
                 &tx,
                 &rx,
@@ -902,7 +957,48 @@ fn pe_main(role: u32) -> Result<(), Fail> {
                 key,
                 op_ctx_ptr,
             )?;
-            assert_eq!(old, 0, "fetch bxor u32 must return the pre-op value");
+
+            // Leg 20: atomic BAND u32 @52 — cell 0x0F9F (leg 19's
+            // result), operand 0xFF00: 0x0F9F & 0xFF00 = 0x0F00.
+            // Rejects: Write and Max store 0xFF00; Min and a no-op
+            // keep 0x0F9F; Add gives 0x0E9F; Bor gives 0xFFF9; Bxor
+            // gives 0xF09F.
+            atomic_leg(
+                "PE1 fi_atomic(band u32)",
+                &[0xFF00u32],
+                AtomicOp::Band,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                52,
+                key,
+                op_ctx_ptr,
+            )?;
+
+            // Leg 21 (last): fetch BXOR u32 @48 — cell 0xFFFFFFFB
+            // (leg 18's element 0, the -5 i32 bit pattern, read as
+            // the u32 datatype), operand 0x1234:
+            // 0xFFFFFFFB ^ 0x1234 = 0xFFFFEDCF; the fetched old
+            // value is 0xFFFFFFFB. Rejects: Write stores 0x1234 and
+            // so does Min (the cell is the larger unsigned operand);
+            // Read and a no-op keep 0xFFFFFFFB, and so does Max; Add
+            // gives 0x112F; Bor gives 0xFFFFFFFF (the cell is
+            // near-all-ones — only Bxor clears the operand bits);
+            // Band gives 0x1230.
+            fetch_leg(
+                "PE1 fi_fetch_atomic(bxor u32)",
+                &[0x1234u32],
+                &[0xFFFFFFFBu32],
+                FetchAtomicOp::Bxor,
+                &ep,
+                &tx,
+                &rx,
+                &mut leg_io,
+                48,
+                key,
+                op_ctx_ptr,
+            )?;
         }
         r => panic!("role must be 0 or 1, got {r}"),
     }
@@ -946,38 +1042,141 @@ fn check_leg(leg: u32, target: &[u64; 8]) {
             // FI_ATOMIC_READ fetches without modifying.
             assert_eq!(tb_u64(target, 3), 0xC0FFEE, "atomic read leaves the cell");
         }
-        9 => assert_eq!(tb_i64(target, 2), 500, "atomic min leg (999 vs 500)"),
-        10 => assert_eq!(tb_i64(target, 2), 900, "fetch max leg (500 vs 900)"),
-        11 => assert_eq!(tb_i64(target, 2), 950, "atomic max leg (900 vs 950)"),
-        12 => assert_eq!(tb_i64(target, 2), 901, "fetch min leg (950 vs 901)"),
-        13 => assert_eq!(tb_i64(target, 2), 0x1234, "fetch write leg (the swap)"),
+        9 => {
+            // 2-element min: element 0 keeps the cell, element 1 takes
+            // the operand — together they reject Write/no-op/Max/Add/
+            // Bor/Band/Bxor (see the leg comment for the values).
+            assert_eq!(
+                tb_i64(target, 2),
+                999,
+                "atomic min leg: element 0 keeps the cell (999 vs 5000)"
+            );
+            assert_eq!(
+                tb_i64(target, 3),
+                7_000_000,
+                "atomic min leg: element 1 takes the operand"
+            );
+        }
+        10 => {
+            // 2-element fetch max: element 0 keeps the cell (Write
+            // would store 500), element 1 takes the operand (a no-op
+            // would keep 7_000_000).
+            assert_eq!(
+                tb_i64(target, 2),
+                999,
+                "fetch max leg: element 0 keeps the cell (999 vs 500)"
+            );
+            assert_eq!(
+                tb_i64(target, 3),
+                8_000_000,
+                "fetch max leg: element 1 takes the operand"
+            );
+        }
+        11 => {
+            // 2-element max: element 0 keeps the cell (Write stores
+            // 500, Bor would give 1015), element 1 takes the operand
+            // (a no-op keeps 8_000_000).
+            assert_eq!(
+                tb_i64(target, 2),
+                999,
+                "atomic max leg: element 0 keeps the cell (999 vs 500)"
+            );
+            assert_eq!(
+                tb_i64(target, 3),
+                9_000_000,
+                "atomic max leg: element 1 takes the operand"
+            );
+        }
+        12 => {
+            // 2-element fetch min: element 0 keeps the cell (Write
+            // would store 4000), element 1 takes the operand (a
+            // no-op would keep 9_000_000).
+            assert_eq!(
+                tb_i64(target, 2),
+                999,
+                "fetch min leg: element 0 keeps the cell (999 vs 4000)"
+            );
+            assert_eq!(
+                tb_i64(target, 3),
+                8_500_000,
+                "fetch min leg: element 1 takes the operand"
+            );
+        }
+        13 => {
+            // The 2-element fetch swap: element 0 stores 700 (Max
+            // would keep 999), element 1 restores 0xC0FFEE (Min would
+            // keep 8_500_000) — the cell legs 14–16 bitwise-run on.
+            assert_eq!(
+                tb_i64(target, 2),
+                700,
+                "fetch write leg: element 0 stores the operand (Max would keep 999)"
+            );
+            assert_eq!(
+                tb_i64(target, 3),
+                0xC0FFEE,
+                "fetch write leg: element 1 stores the operand (Min would keep 8_500_000)"
+            );
+        }
         14 => assert_eq!(
             tb_u64(target, 3),
             0xC0FFEF,
-            "atomic bor leg (0xC0FFEE | 0x0F)"
+            "atomic bor leg (0xC0FFEE | 0x0F; Write/Min would give 0x0F/0xC0FFEE)"
         ),
         15 => assert_eq!(
             tb_u64(target, 3),
             0xC000EF,
-            "fetch band leg (0xC0FFEF & 0xFFFF00FF)"
+            "fetch band leg (0xC0FFEF & 0xFFFF00FF; Read/Min would keep 0xC0FFEF)"
         ),
         16 => assert_eq!(
             tb_u64(target, 3),
             0xCF00E0,
-            "atomic bxor leg (0xC000EF ^ 0x000F000F)"
+            "atomic bxor leg (0xC000EF ^ 0x000F000F; Bor would give 0xCF00EF)"
         ),
-        17 => assert_eq!(tb_i32_off(target, 40), -5, "atomic min i32 leg (0 vs -5)"),
-        18 => assert_eq!(tb_i32_off(target, 44), 3, "fetch max i32 leg (0 vs 3)"),
-        19 => assert_eq!(tb_u32_off(target, 48), 0x55, "fetch bor u32 leg (0 | 0x55)"),
+        17 => {
+            // 2-element i32 min on zero cells: element 0 takes the
+            // negative operand (Band/no-op would leave 0), element 1
+            // stays 0 (Write/Add/Bor/Bxor/Max would all store 300).
+            assert_eq!(
+                tb_i32_off(target, 48),
+                -5,
+                "atomic min i32 leg: element 0 takes the operand (0 vs -5)"
+            );
+            assert_eq!(
+                tb_i32_off(target, 52),
+                0,
+                "atomic min i32 leg: element 1 keeps the zero cell"
+            );
+        }
+        18 => {
+            // 2-element fetch max: element 0 keeps the cell -5
+            // (Write would store -9, Bor would give -1), element 1
+            // takes 400 (a no-op would keep 0) — seeding the non-zero
+            // u32 cells legs 19 and 21 run on.
+            assert_eq!(
+                tb_i32_off(target, 48),
+                -5,
+                "fetch max i32 leg: element 0 keeps the cell (-5 vs -9)"
+            );
+            assert_eq!(
+                tb_i32_off(target, 52),
+                400,
+                "fetch max i32 leg: element 1 takes the operand"
+            );
+        }
+        19 => assert_eq!(
+            tb_u32_off(target, 52),
+            0x0F9F,
+            "fetch bor u32 leg (0x190 | 0x0F0F; Write/Max would store 0x0F0F)"
+        ),
         20 => assert_eq!(
-            tb_u32_off(target, 48),
-            0x05,
-            "atomic band u32 leg (0x55 & 0x0F0F)"
+            tb_u32_off(target, 52),
+            0x0F00,
+            "atomic band u32 leg (0x0F9F & 0xFF00; Min/no-op would keep 0x0F9F)"
         ),
         21 => assert_eq!(
-            tb_u32_off(target, 52),
-            0x1234,
-            "fetch bxor u32 leg (0 ^ 0x1234)"
+            tb_u32_off(target, 48),
+            0xFFFFEDCF,
+            "fetch bxor u32 leg (0xFFFFFFFB ^ 0x1234; Bor would give 0xFFFFFFFF)"
         ),
         n => panic!("PE0 has no check for leg {n}"),
     }
@@ -994,7 +1193,7 @@ fn tb_i64(target: &[u64; 8], idx: usize) -> i64 {
 /// The i32 cell at byte `off` of the target (the 32-bit legs'
 /// datatype), read the same volatile way as `tb_i64` — peer-written
 /// memory, FFI-clobber reads only. `off` must be 4-aligned (the
-/// legs use 40/44).
+/// legs use 48/52).
 fn tb_i32_off(target: &[u64; 8], off: usize) -> i32 {
     debug_assert_eq!(off % 4, 0, "i32 cell must be 4-aligned");
     // SAFETY: `off + 4 <= 64` for every legs' offset, and the u8* →
@@ -1063,18 +1262,21 @@ impl LegIo {
     }
 }
 
-/// PE1's non-fetching atomic-leg driver (legs 9–21): post one `T`-typed
-/// operand through the EAGAIN retry path, drain the context-correlated
-/// TX completion, then run the strict ack/go tail so PE0 checks its
-/// own memory before the next leg lands. The operands are chosen so
-/// the op's effect is observable (a no-op would fail PE0's check).
+/// PE1's non-fetching atomic-leg driver (legs 9–21): post the
+/// `T`-typed operand vector through the EAGAIN retry path, drain the
+/// context-correlated TX completion, then run the strict ack/go tail so
+/// PE0 checks its own memory before the next leg lands. The operand
+/// vector and the cells it lands on are chosen per leg (see each leg's
+/// comment) so the op's result vector is shared by no other wrapped op
+/// in the AtomicOp family — a mis-wired or dropped op fails PE0's
+/// check.
 // 10 args: what/operand/op + the ep/Cq pair + the LegIo tail state +
 // the addressing pair + the context pointer — the same shape every
 // leg posts; collapsing it would hide the one-op-per-leg protocol.
 #[allow(clippy::too_many_arguments)]
 fn atomic_leg<T: AtomicElem>(
     what: &str,
-    operand: T,
+    operand: &[T],
     op: AtomicOp,
     ep: &Ep<'_, '_, '_, '_, '_, '_, '_>,
     tx: &Cq<'_>,
@@ -1084,13 +1286,12 @@ fn atomic_leg<T: AtomicElem>(
     key: u64,
     op_ctx_ptr: *mut c_void,
 ) -> Result<(), Fail> {
-    let operand = [operand];
     // SAFETY: `operand` stays valid and untouched until the
     // completion below is read (the fi_atomic CONTRACT).
     unsafe {
         post_retry(
             what,
-            || ep.atomic::<T>(&operand, op, leg_io.dest, remote_addr, key, op_ctx_ptr),
+            || ep.atomic::<T>(operand, op, leg_io.dest, remote_addr, key, op_ctx_ptr),
             tx,
             rx,
         )?
@@ -1101,15 +1302,20 @@ fn atomic_leg<T: AtomicElem>(
 }
 
 /// PE1's fetching atomic-leg driver: as `atomic_leg`, but the
-/// pre-operation value comes back and is returned for the PE1-side
-/// assert (results are written lazily — the completion above is
-/// drained before the value is read).
+/// pre-operation values come back and are asserted here against
+/// `expect_old` (results are written lazily — the completion above is
+/// drained before the values are read); the cells the op leaves are
+/// asserted by PE0's check_leg. Both the operand vector and the
+/// cells it lands on are chosen per leg so the op's result vector is
+/// shared by no other wrapped op in the FetchAtomicOp family.
 #[allow(clippy::missing_panics_doc)]
-// 10 args, as `atomic_leg`: one fetch leg's full post shape.
+// 11 args, as `atomic_leg` plus the expected pre-op vector: one fetch
+// leg's full post shape.
 #[allow(clippy::too_many_arguments)]
-fn fetch_leg<T: AtomicElem + Default>(
+fn fetch_leg<T: AtomicElem + Default + PartialEq + fmt::Debug>(
     what: &str,
-    operand: T,
+    operand: &[T],
+    expect_old: &[T],
     op: FetchAtomicOp,
     ep: &Ep<'_, '_, '_, '_, '_, '_, '_>,
     tx: &Cq<'_>,
@@ -1118,9 +1324,8 @@ fn fetch_leg<T: AtomicElem + Default>(
     remote_addr: u64,
     key: u64,
     op_ctx_ptr: *mut c_void,
-) -> Result<T, Fail> {
-    let operand = [operand];
-    let mut result = [T::default()];
+) -> Result<(), Fail> {
+    let mut result = vec![T::default(); operand.len()];
     // SAFETY: `operand` and `result` both stay valid and untouched
     // until the completion below is read (the fi_fetch_atomic
     // CONTRACT: results are written lazily).
@@ -1129,7 +1334,7 @@ fn fetch_leg<T: AtomicElem + Default>(
             what,
             || {
                 ep.fetch_atomic::<T>(
-                    &operand,
+                    operand,
                     &mut result,
                     op,
                     leg_io.dest,
@@ -1144,8 +1349,8 @@ fn fetch_leg<T: AtomicElem + Default>(
     };
     let entry = poll_read(tx, &format!("{what} completion"))?;
     assert_eq!(entry.op_context, op_ctx_ptr, "{what}: op_context");
-    leg_io.ack_and_wait_go(ep, tx, rx)?;
-    Ok(result[0])
+    assert_eq!(result, expect_old, "{what}: fetched pre-op values");
+    leg_io.ack_and_wait_go(ep, tx, rx)
 }
 
 /// Poll the TX CQ for the one expected data-op completion and assert

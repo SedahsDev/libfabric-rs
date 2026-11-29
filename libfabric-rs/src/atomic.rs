@@ -21,9 +21,9 @@
 //! Write/Add/Min/Max/Bor/Band/Bxor, the fetch family those plus
 //! Read, and the compare family the swaps — cross-family pairs
 //! (`FI_ATOMIC_READ` in the plain family, any data op in compare,
-//! `FI_CSWAP` outside compare) are rejected `-FI_EOPNOTSUPP`. The
-//! logical ops LOR/LAND/LXOR are probed VALID on both data families
-//! and NOT surfaced (no consumer; future work).
+//! `FI_CSWAP` outside compare) are rejected `-FI_EOPNOTSUPP`. PROD
+//! and the logical ops LOR/LAND/LXOR are probed VALID on both data
+//! families and NOT surfaced (no consumer; future work).
 
 use crate::av::FiAddr;
 use crate::ep::Ep;
@@ -80,9 +80,10 @@ impl AtomicElem for u64 {
 /// `cell OP operand` (Write: `operand`; Add: `cell + operand`;
 /// Min/Max: the smaller/larger of the two; Bor/Band/Bxor:
 /// `cell | / & / ^ operand` — the bitwise forms are commutative, so
-/// no operand order is observable, and the logical forms
-/// (LOR/LAND/LXOR) are deliberately not part of this enum: they are
-/// probed valid on 1.22.0 `tcp;ofi_rxm` but unwrapped — no consumer).
+/// no operand order is observable, and the product op PROD and the
+/// logical forms (LOR/LAND/LXOR) are deliberately not part of this
+/// enum: they are probed valid on 1.22.0 `tcp;ofi_rxm` but
+/// unwrapped — no consumer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtomicOp {
     /// Store the operand (`FI_ATOMIC_WRITE`).
@@ -377,8 +378,9 @@ impl Ep<'_, '_, '_, '_, '_, '_, '_> {
     /// shape on all four of i32/i64/u32/u64: Write/Add/Min/Max/
     /// Bor/Band/Bxor supported — max_count 4072 on the 32-bit types,
     /// 2036 on the 64-bit ones; Read and the swap ops are rejected in
-    /// this family (they belong to fetch/compare); the logical ops
-    /// LOR/LAND/LXOR are supported-but-unwrapped (no consumer).
+    /// this family (they belong to fetch/compare); PROD and the
+    /// logical ops LOR/LAND/LXOR are supported-but-unwrapped
+    /// (no consumer).
     pub fn atomic_valid<T: AtomicElem>(&self, op: AtomicOp) -> Result<usize, Error> {
         let mut count: usize = 0;
         // SAFETY: `self.fid` is the live owned endpoint handle; the
@@ -401,7 +403,8 @@ impl Ep<'_, '_, '_, '_, '_, '_, '_> {
     /// shape on all four datatypes: Write/Add/Min/Max/Bor/Band/Bxor
     /// AND Read supported (max_count 4072 on the 32-bit types, 2036
     /// on the 64-bit ones); the swap ops are rejected in this family
-    /// (compare-only); the logical LOR/LAND/LXOR supported-but-unwrapped.
+    /// (compare-only); PROD and the logical LOR/LAND/LXOR
+    /// supported-but-unwrapped.
     pub fn fetch_atomic_valid<T: AtomicElem>(&self, op: FetchAtomicOp) -> Result<usize, Error> {
         let mut count: usize = 0;
         // SAFETY: as for atomic_valid; fi_fetch_atomicvalid only probes
