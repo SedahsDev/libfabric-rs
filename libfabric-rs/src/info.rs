@@ -10,6 +10,219 @@ use crate::error::{check, Error};
 use std::ffi::CStr;
 use std::marker::PhantomData;
 
+/// The memory-registration mode bits (`fi_domain_attr.mr_mode`, the
+/// `FI_MR_*` bits of fi_mr(3) / fi_domain(3)): a set assembled with `|`
+/// from the associated constants below.
+///
+/// These bits are the *negotiation channel* between application and
+/// provider, and the exact protocol is fi_mr(3)'s (quoted):
+///
+/// > "The following mr_mode bits are provided as input into fi_getinfo.
+/// > If a provider requires the behavior defined for an mr_mode bit, it
+/// > will leave the bit set on output to fi_getinfo. Otherwise, the
+/// > provider can clear the bit to indicate that the behavior is not
+/// > needed. By setting an mr_mode bit, the application has agreed to
+/// > adjust its behavior as indicated. Importantly, applications that
+/// > choose to support an mr_mode must be prepared to handle the case
+/// > where the mr_mode is not required. A provider will clear an
+/// > mr_mode bit if it is not needed."
+///
+/// So: **set on input = the application ACKs the behavior** (agrees to
+/// perform the extra steps the bit defines), and **set on output = the
+/// provider REQUIRES it**. Bits the provider does not need come back
+/// cleared, which is why an application that acked a bit must also work
+/// when it is absent ([`MrMode::contains`] on the returned
+/// [`Info::mr_mode`] is the check). Providers whose *required* bits
+/// exceed what the hints acked are filtered out of the result entirely
+/// (`-FI_ENODATA` for that provider, fi_getinfo(3)).
+///
+/// The compatibility values [`MrMode::BASIC`] and [`MrMode::SCALABLE`]
+/// (libfabric ≤ 1.4 encodings, deprecated but still honored) are NOT
+/// combinable with the bits — fi_mr(3): "FI_MR_BASIC must be set alone
+/// and not paired with mr_mode bits", and unlike the bits, "if
+/// FI_MR_BASIC is set on input to fi_getinfo(), it will not be cleared
+/// by the provider" (it *forces* basic registration; probed on 1.22.0
+/// `tcp;ofi_rxm`: a `FI_MR_BASIC` hint comes back as `FI_MR_BASIC`).
+/// An all-zero value is `FI_MR_UNSPEC` — per fi_domain(3) it "may be
+/// used to indicate support for any registration mode".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MrMode(u32);
+
+impl MrMode {
+    /// `FI_MR_BASIC` (1): the deprecated ≤ 1.4 encoding that *forces*
+    /// basic registration when set as a hint. Equivalent in behavior to
+    /// `FI_MR_VIRT_ADDR | FI_MR_ALLOCATED | FI_MR_PROV_KEY` (fi_mr(3)),
+    /// but must be passed alone and is not cleared by the provider.
+    /// Prefer the explicit bits for new code.
+    pub const BASIC: MrMode = MrMode(fi_sys::bindings::fi_mr_mode::FI_MR_BASIC as u32);
+    /// `FI_MR_SCALABLE` (2): the deprecated ≤ 1.4 encoding for scalable
+    /// registration; the default behavior since 1.5 when no bits are
+    /// set. Must not be combined with other bits.
+    pub const SCALABLE: MrMode = MrMode(fi_sys::bindings::fi_mr_mode::FI_MR_SCALABLE as u32);
+    /// `FI_MR_LOCAL`: all data buffers touched by the local hardware
+    /// must be registered and a valid `desc` passed into applicable
+    /// data transfer operations (fi_mr(3)).
+    pub const LOCAL: MrMode = MrMode(fi_sys::bindings::FI_MR_LOCAL);
+    /// `FI_MR_RAW`: keys are raw — the application must use
+    /// `fi_mr_raw_attr()` locally and `fi_mr_map_raw()` at the peer
+    /// before targeting the region (fi_mr(3).
+    pub const RAW: MrMode = MrMode(fi_sys::bindings::FI_MR_RAW);
+    /// `FI_MR_VIRT_ADDR`: peers address the region by its virtual
+    /// address (plus offset), not by a 0-based offset into the
+    /// registered range — addressing data must be exchanged with peers
+    /// (fi_mr(3).
+    pub const VIRT_ADDR: MrMode = MrMode(fi_sys::bindings::FI_MR_VIRT_ADDR);
+    /// `FI_MR_ALLOCATED`: registered ranges must be backed by physical
+    /// pages at registration time, and the virtual↔physical mapping
+    /// must not change (no `free()` of a registered MR) while the MR
+    /// lives (fi_mr(3). CXI requires this unless ODP is enabled
+    /// (fi_cxi(7)).
+    pub const ALLOCATED: MrMode = MrMode(fi_sys::bindings::FI_MR_ALLOCATED);
+    /// `FI_MR_PROV_KEY`: the provider does NOT support
+    /// application-requested keys — it assigns its own, returned by
+    /// `fi_mr_key()`, and `fi_mr_attr.requested_key` is ignored
+    /// (fi_mr(3). The one bit an openshmem-style client-key transport
+    /// must NOT ack: a provider that requires it cannot honor
+    /// `requested_key` at all.
+    pub const PROV_KEY: MrMode = MrMode(fi_sys::bindings::FI_MR_PROV_KEY);
+    /// `FI_MR_MMU_NOTIFY`: the application must notify the provider
+    /// (`fi_mr_refresh()`) that physical pages back the region before
+    /// it is accessed by a data transfer (fi_mr(3).
+    pub const MMU_NOTIFY: MrMode = MrMode(fi_sys::bindings::FI_MR_MMU_NOTIFY);
+    /// `FI_MR_RMA_EVENT`: memory regions associated with RMA events or
+    /// completion counters must be created with the `FI_RMA_EVENT`
+    /// flag, are born disabled, and must be enabled with
+    /// `fi_mr_enable()` after all counter bindings (fi_mr(3).
+    pub const RMA_EVENT: MrMode = MrMode(fi_sys::bindings::FI_MR_RMA_EVENT);
+    /// `FI_MR_ENDPOINT`: the provider associates memory regions with
+    /// **endpoints** rather than domains — MRs are created in a
+    /// disabled state, must be bound to an endpoint (`fi_mr_bind()`)
+    /// and then enabled (`fi_mr_enable()`) before use (fi_mr(3)). CXI
+    /// (Slingshot) requires this bit (fi_cxi(7): "The provider
+    /// implements scalable memory registration. The provider requires
+    /// FI_MR_ENDPOINT"). The data-path handling this crate grows for it
+    /// is [`crate::mr::Mr::bind_ep`].
+    pub const ENDPOINT: MrMode = MrMode(fi_sys::bindings::FI_MR_ENDPOINT);
+    /// `FI_MR_HMEM`: device-allocated buffers must be registered via
+    /// `fi_mr_regattr` with the `iface`/`device` fields filled out
+    /// (fi_mr(3); tied to the `FI_HMEM` capability).
+    pub const HMEM: MrMode = MrMode(fi_sys::bindings::FI_MR_HMEM);
+    /// `FI_MR_COLLECTIVE`: buffers used in collective operations must
+    /// be registered with the `FI_COLLECTIVE` flag (fi_mr(3); tied to
+    /// the `FI_COLLECTIVE` capability).
+    pub const COLLECTIVE: MrMode = MrMode(fi_sys::bindings::FI_MR_COLLECTIVE);
+
+    /// The raw `fi_domain_attr.mr_mode` value (the `FI_MR_*` bits).
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// The bit set from a raw `mr_mode` value. Values with bits this
+    /// 1.22 surface does not name are preserved verbatim in `bits()`
+    /// (never silently dropped).
+    pub const fn from_bits(bits: u32) -> MrMode {
+        MrMode(bits)
+    }
+
+    /// `FI_MR_UNSPEC` (0): per fi_domain(3), "may be used to indicate
+    /// support for any registration mode".
+    pub const UNSPEC: MrMode = MrMode(0);
+
+    /// True when every bit set in `other` is also set here.
+    pub const fn contains(self, other: MrMode) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// True when any bit of `other` is set here.
+    pub const fn intersects(self, other: MrMode) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// True for the deprecated `FI_MR_BASIC` encoding (the value 1
+    /// alone, not combinable with the bits).
+    pub const fn is_basic(self) -> bool {
+        self.0 == fi_sys::bindings::fi_mr_mode::FI_MR_BASIC as u32
+    }
+
+    /// True for the deprecated `FI_MR_SCALABLE` encoding (the value 2
+    /// alone).
+    pub const fn is_scalable(self) -> bool {
+        self.0 == fi_sys::bindings::fi_mr_mode::FI_MR_SCALABLE as u32
+    }
+}
+
+impl std::ops::BitOr for MrMode {
+    type Output = MrMode;
+    fn bitor(self, rhs: MrMode) -> MrMode {
+        MrMode(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for MrMode {
+    fn bitor_assign(&mut self, rhs: MrMode) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Decoded like the probe output (`FI_MR_ENDPOINT|FI_MR_ALLOCATED`),
+/// so logs on any host can be compared against `probes/cxi_mode_probe.c`
+/// without a decoding table.
+impl std::fmt::Display for MrMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_basic() {
+            return write!(f, "FI_MR_BASIC");
+        }
+        if self.is_scalable() {
+            return write!(f, "FI_MR_SCALABLE");
+        }
+        if self.0 == 0 {
+            return write!(f, "FI_MR_UNSPEC");
+        }
+        let mut first = true;
+        let mut bit =
+            |f: &mut std::fmt::Formatter<'_>, name: &str, set: bool| -> std::fmt::Result {
+                if set {
+                    if !first {
+                        write!(f, "|")?;
+                    }
+                    first = false;
+                    write!(f, "{name}")
+                } else {
+                    Ok(())
+                }
+            };
+        bit(f, "FI_MR_LOCAL", self.intersects(MrMode::LOCAL))?;
+        bit(f, "FI_MR_RAW", self.intersects(MrMode::RAW))?;
+        bit(f, "FI_MR_VIRT_ADDR", self.intersects(MrMode::VIRT_ADDR))?;
+        bit(f, "FI_MR_ALLOCATED", self.intersects(MrMode::ALLOCATED))?;
+        bit(f, "FI_MR_PROV_KEY", self.intersects(MrMode::PROV_KEY))?;
+        bit(f, "FI_MR_MMU_NOTIFY", self.intersects(MrMode::MMU_NOTIFY))?;
+        bit(f, "FI_MR_RMA_EVENT", self.intersects(MrMode::RMA_EVENT))?;
+        bit(f, "FI_MR_ENDPOINT", self.intersects(MrMode::ENDPOINT))?;
+        bit(f, "FI_MR_HMEM", self.intersects(MrMode::HMEM))?;
+        bit(f, "FI_MR_COLLECTIVE", self.intersects(MrMode::COLLECTIVE))?;
+        // Anything the 1.22 surface does not name: hex, never dropped.
+        let named = MrMode::LOCAL.0
+            | MrMode::RAW.0
+            | MrMode::VIRT_ADDR.0
+            | MrMode::ALLOCATED.0
+            | MrMode::PROV_KEY.0
+            | MrMode::MMU_NOTIFY.0
+            | MrMode::RMA_EVENT.0
+            | MrMode::ENDPOINT.0
+            | MrMode::HMEM.0
+            | MrMode::COLLECTIVE.0;
+        let unknown = self.0 & !named;
+        if unknown != 0 {
+            if !first {
+                write!(f, "|")?;
+            }
+            write!(f, "0x{unknown:x}")?;
+        }
+        Ok(())
+    }
+}
+
 /// The list of providers matching a query: the `fi_info` linked list
 /// returned by one `fi_getinfo` call.
 ///
@@ -54,6 +267,69 @@ impl FabricInfo {
         // SAFETY: `hints` is the fresh allocinfo struct, writable for
         // the duration of this function; caps is the only field set.
         unsafe { (*hints).caps = caps };
+        let list = FabricInfo::query(hints);
+        // SAFETY: `hints` was allocated by fi_shim_allocinfo above and
+        // is freed exactly once, here — after the query that read it.
+        unsafe { fi_sys::bindings::fi_freeinfo(hints) };
+        list
+    }
+
+    /// Negotiate providers for `caps` and the memory-registration
+    /// behaviors the application supports
+    /// (`fi_getinfo` with hints whose `caps` are `caps` and whose
+    /// `domain_attr.mr_mode` is `supported_mr_modes`).
+    ///
+    /// This is the fi_mr(3) ACK path, verbatim: "By setting an mr_mode
+    /// bit, the application has agreed to adjust its behavior as
+    /// indicated" — every bit set in `supported_mr_modes` is a behavior
+    /// the caller promises to perform (register before local use for
+    /// `FI_MR_LOCAL`, exchange virtual addresses for `FI_MR_VIRT_ADDR`,
+    /// bind-then-enable for `FI_MR_ENDPOINT`, ...). Providers then keep
+    /// the bits they *require* and clear the rest ("A provider will
+    /// clear an mr_mode bit if it is not needed"), so on the returned
+    /// records [`Info::mr_mode`] is always a subset of
+    /// `supported_mr_modes`; a provider that requires a bit the caller
+    /// did not ack is filtered out of the list with `-FI_ENODATA` for
+    /// that provider (fi_getinfo(3)). Bits that remain set are the
+    /// provider's requirements — an application must keep working
+    /// when an acked bit comes back cleared ("applications that choose
+    /// to support an mr_mode must be prepared to handle the case where
+    /// the mr_mode is not required").
+    ///
+    /// The CXI (Slingshot) portability example: fi_cxi(7) — "The
+    /// provider implements scalable memory registration. The provider
+    /// requires FI_MR_ENDPOINT. FI_MR_ALLOCATED is required if ODP in
+    /// not enabled or not desired. Client specified 32-bit MR keys are
+    /// the default unless FI_MR_PROV_KEY is specified" — so an
+    /// application that binds its MRs to an endpoint
+    /// ([`crate::mr::Mr::bind_ep`]) and uses client keys acks at least
+    /// `FI_MR_ENDPOINT | FI_MR_ALLOCATED`, and one that needs its own
+    /// `requested_key` honored acks everything EXCEPT
+    /// `FI_MR_PROV_KEY`. What CXI actually returns on hardware is
+    /// measured by `probes/cxi_mode_probe.c` (no Cassini NIC on the
+    /// dev machine — that part is target-verified, see the README).
+    ///
+    /// An empty `supported_mr_modes` is `FI_MR_UNSPEC` — per
+    /// fi_domain(3) it "may be used to indicate support for any
+    /// registration mode". `caps` uses the `FI_*` capability bits.
+    /// Returns `-FI_ENODATA` when no provider matches.
+    pub fn get_negotiated(caps: u64, supported_mr_modes: MrMode) -> Result<FabricInfo, Error> {
+        // SAFETY: as get_with_caps — fresh allocinfo hints, one field
+        // pair set (caps + the acked mr_mode bits), freed exactly once
+        // after the query.
+        let hints: *mut fi_sys::bindings::fi_info =
+            unsafe { fi_sys::bindings::fi_shim_allocinfo() };
+        assert!(!hints.is_null(), "fi_allocinfo failed");
+        // SAFETY: `hints` is the fresh allocinfo struct, writable for
+        // the duration of this function; the caps and the mr_mode bits
+        // are the only fields set. The domain_attr sub-struct is
+        // allocated (non-NULL) by fi_allocinfo — asserted below.
+        unsafe {
+            (*hints).caps = caps;
+            let dom = (*hints).domain_attr;
+            assert!(!dom.is_null(), "fi_allocinfo gave a NULL domain_attr");
+            (*dom).mr_mode = supported_mr_modes.bits() as std::os::raw::c_int;
+        }
         let list = FabricInfo::query(hints);
         // SAFETY: `hints` was allocated by fi_shim_allocinfo above and
         // is freed exactly once, here — after the query that read it.
@@ -193,6 +469,33 @@ impl Info<'_> {
         self.info().caps
     }
 
+    /// The memory-registration mode this record's domains require
+    /// (`fi_domain_attr.mr_mode`), as typed bits ([`MrMode`]). On a
+    /// record returned by [`FabricInfo::get`] / `get_with_caps` this is
+    /// the provider's *unnegotiated* requirement set (probed 1.22.0:
+    /// every installed provider reports `FI_MR_UNSPEC`, the scalable
+    /// default); on a record returned by [`FabricInfo::get_negotiated`]
+    /// every bit here was acked by the caller's hints and survived the
+    /// provider's clearing — the bits that remain are what the domain
+    /// WILL require (fi_mr(3): "If a provider requires the behavior
+    /// defined for an mr_mode bit, it will leave the bit set on
+    /// output to fi_getinfo").
+    pub fn mr_mode(&self) -> MrMode {
+        MrMode::from_bits(self.domain_attr().mr_mode as u32)
+    }
+
+    /// The MR key size this record's domains produce
+    /// (`fi_domain_attr.mr_key_size`, in bytes). fi_domain(3):
+    /// "Applications that request their own MR key must select a value
+    /// within the range specified by this value" — CXI's
+    /// client-specified keys are 32-bit (fi_cxi(7)), so a
+    /// hardware-portable client key stays within 32 bits (e.g.
+    /// openshmem-rs's `0x5EED_0001` heap key does). Probed 1.22.0
+    /// `tcp;ofi_rxm`: 8.
+    pub fn mr_key_size(&self) -> usize {
+        self.domain_attr().mr_key_size
+    }
+
     /// The raw `fi_info` pointer, for the crate-internal bootstrap calls
     /// (`fi_fabric`, `fi_domain`) that take attributes out of it.
     pub(crate) fn as_ptr(&self) -> *const fi_sys::bindings::fi_info {
@@ -254,6 +557,176 @@ impl Info<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The typed MrMode bits are the fi-sys constants verbatim — a
+    /// rename or renumber in the bindings must break this test, not
+    /// silently pass through.
+    #[test]
+    fn mrmode_bit_values_match_fi_sys() {
+        assert_eq!(
+            MrMode::BASIC.bits(),
+            fi_sys::bindings::fi_mr_mode::FI_MR_BASIC as u32
+        );
+        assert_eq!(
+            MrMode::SCALABLE.bits(),
+            fi_sys::bindings::fi_mr_mode::FI_MR_SCALABLE as u32
+        );
+        assert_eq!(MrMode::LOCAL.bits(), fi_sys::bindings::FI_MR_LOCAL);
+        assert_eq!(MrMode::RAW.bits(), fi_sys::bindings::FI_MR_RAW);
+        assert_eq!(MrMode::VIRT_ADDR.bits(), fi_sys::bindings::FI_MR_VIRT_ADDR);
+        assert_eq!(MrMode::ALLOCATED.bits(), fi_sys::bindings::FI_MR_ALLOCATED);
+        assert_eq!(MrMode::PROV_KEY.bits(), fi_sys::bindings::FI_MR_PROV_KEY);
+        assert_eq!(
+            MrMode::MMU_NOTIFY.bits(),
+            fi_sys::bindings::FI_MR_MMU_NOTIFY
+        );
+        assert_eq!(MrMode::RMA_EVENT.bits(), fi_sys::bindings::FI_MR_RMA_EVENT);
+        assert_eq!(MrMode::ENDPOINT.bits(), fi_sys::bindings::FI_MR_ENDPOINT);
+        assert_eq!(MrMode::HMEM.bits(), fi_sys::bindings::FI_MR_HMEM);
+        assert_eq!(
+            MrMode::COLLECTIVE.bits(),
+            fi_sys::bindings::FI_MR_COLLECTIVE
+        );
+        assert_eq!(MrMode::UNSPEC.bits(), 0);
+        assert!(MrMode::BASIC.is_basic());
+        assert!(MrMode::SCALABLE.is_scalable());
+        assert!(!MrMode::ENDPOINT.is_basic());
+    }
+
+    /// Display decodes exactly like the committed probe
+    /// (probes/cxi_mode_probe.c) prints mr_mode, so a CXI host's
+    /// probe output and a wrapper log can be diffed by eye. The
+    /// fabricated values here include bits no installed provider
+    /// returns — the decode is what is under test, not any provider.
+    #[test]
+    fn mrmode_display_decodes_like_the_probe() {
+        assert_eq!(MrMode::UNSPEC.to_string(), "FI_MR_UNSPEC");
+        assert_eq!(MrMode::BASIC.to_string(), "FI_MR_BASIC");
+        assert_eq!(MrMode::SCALABLE.to_string(), "FI_MR_SCALABLE");
+        // The CXI shape fi_cxi(7) describes (measured on target by
+        // the probe; fabricated here for the decode only). Bits print
+        // in ascending numeric order — the same canonical order
+        // probes/cxi_mode_probe.c decodes with.
+        let cxi_like = MrMode::ENDPOINT | MrMode::ALLOCATED;
+        assert_eq!(cxi_like.to_string(), "FI_MR_ALLOCATED|FI_MR_ENDPOINT");
+        // A mode value with a bit this 1.22 surface does not name:
+        // printed hex, never dropped (mr_mode values from a newer
+        // libfabric must not decode to a lie).
+        let unknown = MrMode::ENDPOINT | MrMode::from_bits(1 << 20);
+        assert_eq!(unknown.to_string(), "FI_MR_ENDPOINT|0x100000");
+    }
+
+    /// The subset logic the negotiation contract rests on, exercised
+    /// on fabricated mode values (the CXI-shaped check the wrapper
+    /// docs prescribe): a returned requirement set is acceptable iff
+    /// every bit was acked; a bit the app did not ack makes the
+    /// provider unusable, whatever else matches.
+    #[test]
+    fn mrmode_subset_logic_accepts_only_acked_bits() {
+        let supported = MrMode::LOCAL
+            | MrMode::VIRT_ADDR
+            | MrMode::ALLOCATED
+            | MrMode::PROV_KEY
+            | MrMode::MMU_NOTIFY
+            | MrMode::ENDPOINT;
+        // CXI-shaped return (fi_cxi(7): ENDPOINT required,
+        // ALLOCATED unless ODP, client keys): accepted.
+        let cxi_return = MrMode::ENDPOINT | MrMode::ALLOCATED;
+        assert!(supported.contains(cxi_return));
+        assert!(!cxi_return.contains(MrMode::ENDPOINT | MrMode::HMEM));
+        // A provider demanding FI_MR_HMEM the app did not ack: out.
+        let demanding = cxi_return | MrMode::HMEM;
+        assert!(!supported.contains(demanding));
+        assert!(supported.intersects(demanding));
+        // Everything acked is fine, nothing acked accepts the empty
+        // requirement set (FI_MR_UNSPEC).
+        assert!(supported.contains(MrMode::UNSPEC));
+        assert!(!MrMode::UNSPEC.intersects(cxi_return));
+    }
+
+    /// The real ACK negotiation: hint every bit this crate names and
+    /// the returned records' mr_mode must be a SUBSET of the acked
+    /// set (fi_mr(3): "A provider will clear an mr_mode bit if it is
+    /// not needed"). On the 1.22.0 Beast install every enumerated
+    /// provider comes back with mr_mode 0 (shm and sm2 included) —
+    /// inside the ack set; the assertion is the contract, so it
+    /// holds on any install.
+    #[test]
+    fn getinfo_negotiated_returns_subset_of_acked_bits() {
+        let acked = MrMode::LOCAL
+            | MrMode::RAW
+            | MrMode::VIRT_ADDR
+            | MrMode::ALLOCATED
+            | MrMode::PROV_KEY
+            | MrMode::MMU_NOTIFY
+            | MrMode::RMA_EVENT
+            | MrMode::ENDPOINT
+            | MrMode::HMEM
+            | MrMode::COLLECTIVE;
+        let list = FabricInfo::get_negotiated(0, acked).expect("negotiated fi_getinfo failed");
+        assert!(!list.is_empty());
+        for info in list.iter() {
+            assert!(
+                acked.contains(info.mr_mode()),
+                "provider {} returned mr_mode {} outside the acked set {}",
+                info.provider(),
+                info.mr_mode(),
+                acked
+            );
+            assert!(
+                (1..=8).contains(&info.mr_key_size()),
+                "provider {} mr_key_size {} outside 1..=8",
+                info.provider(),
+                info.mr_key_size()
+            );
+        }
+    }
+
+    /// A minimal CXI-shaped ACK (endpoint-scoped MRs, allocated
+    /// buffers, no provider keys) still lists the scalable-default
+    /// providers: they clear the bits they do not need (probed
+    /// 1.22.0 tcp;ofi_rxm: full-ack and ENDPOINT|ALLOCATED-only hints
+    /// both return mr_mode 0 records). This is the exact hint shape
+    /// an openshmem-style client-key transport would use on Slingshot.
+    #[test]
+    fn getinfo_negotiated_endpoint_ack_still_lists_scalable_providers() {
+        let cxi_shaped = MrMode::ENDPOINT | MrMode::ALLOCATED;
+        let list = FabricInfo::get_negotiated(0, cxi_shaped)
+            .expect("CXI-shaped negotiated fi_getinfo failed");
+        assert!(
+            !list.is_empty(),
+            "no provider accepted the ENDPOINT|ALLOCATED ack — the \
+             scalable-default providers should clear the bits"
+        );
+        for info in list.iter() {
+            assert!(
+                cxi_shaped.contains(info.mr_mode()),
+                "provider {} returned mr_mode {} outside ENDPOINT|ALLOCATED",
+                info.provider(),
+                info.mr_mode()
+            );
+        }
+    }
+
+    /// FI_MR_BASIC forcing: the deprecated compat value is NOT
+    /// cleared by the provider (fi_mr(3): "if FI_MR_BASIC is set on
+    /// input to fi_getinfo(), it will not be cleared by the
+    /// provider"). Probed 1.22.0: tcp and tcp;ofi_rxm both accept a
+    /// BASIC hint and return BASIC records.
+    #[test]
+    fn getinfo_negotiated_basic_mode_round_trips_uncleared() {
+        let list = FabricInfo::get_negotiated(0, MrMode::BASIC)
+            .expect("BASIC-negotiated fi_getinfo failed");
+        assert!(!list.is_empty());
+        for info in list.iter() {
+            assert!(
+                info.mr_mode().is_basic(),
+                "provider {} cleared or altered the FI_MR_BASIC hint (got {})",
+                info.provider(),
+                info.mr_mode()
+            );
+        }
+    }
 
     /// The real `fi_getinfo` enumeration: must list at least one provider
     /// on any machine with a working libfabric (Beast: tcp over enp6s0;
