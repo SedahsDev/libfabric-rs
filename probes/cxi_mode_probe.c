@@ -103,7 +103,7 @@ static void decode_mr_mode(int m, char *buf, size_t sz)
     if (m & FI_MR_HMEM)       p += snprintf(p, sz - (p - buf), "FI_MR_HMEM|");
     if (m & FI_MR_COLLECTIVE) p += snprintf(p, sz - (p - buf), "FI_MR_COLLECTIVE|");
     if (p > buf && *(p - 1) == '|')
-        *(p - 1) = '\0';
+        *(p - 1) = '\0', p--;
     else
         snprintf(p, sz - (p - buf), "0x%x", m); /* all-unknown value */
     /* residual unknown bits are appended after the named ones, never

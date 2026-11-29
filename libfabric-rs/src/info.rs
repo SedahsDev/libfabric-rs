@@ -648,9 +648,9 @@ mod tests {
     /// the returned records' mr_mode must be a SUBSET of the acked
     /// set (fi_mr(3): "A provider will clear an mr_mode bit if it is
     /// not needed"). On the 1.22.0 Beast install every enumerated
-    /// provider comes back with mr_mode 0 or FI_MR_HMEM|
-    /// FI_MR_VIRT_ADDR (shm) / FI_MR_HMEM (sm2) — all inside the ack
-    /// set; the assertion is the contract, so it holds on any install.
+    /// provider comes back with mr_mode 0 (shm and sm2 included) —
+    /// inside the ack set; the assertion is the contract, so it
+    /// holds on any install.
     #[test]
     fn getinfo_negotiated_returns_subset_of_acked_bits() {
         let acked = MrMode::LOCAL
