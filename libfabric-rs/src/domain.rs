@@ -4,7 +4,7 @@
 
 use crate::error::{check, Error};
 use crate::fabric::Fabric;
-use crate::info::Info;
+use crate::info::{Info, MrMode};
 use std::marker::PhantomData;
 
 /// A domain handle (`fi_domain`): the object that scopes endpoints,
@@ -27,6 +27,11 @@ use std::marker::PhantomData;
 /// future work and will state its own audited promise.
 pub struct Domain<'f> {
     fid: *mut fi_sys::bindings::fid_domain,
+    /// The mr_mode of the `fi_info` this domain was opened from, read
+    /// at construction (the info record is not retained). This is the
+    /// domain's memory-registration REQUIREMENT set — what
+    /// [`Domain::mr_mode`] reports and what the MR surface branches on.
+    mr_mode: MrMode,
     fabric: PhantomData<&'f Fabric>,
 }
 
@@ -55,11 +60,33 @@ impl Domain<'_> {
         };
         check(rc)?;
         assert!(!fid.is_null(), "fi_domain returned 0 but a NULL domain");
+        // The mr_mode the domain was negotiated with: read from the
+        // same info record fi_domain consumed (its domain_attr is
+        // filled by fi_getinfo), before the caller's Info borrow ends.
+        let mr_mode = info.mr_mode();
         Ok(Domain {
             fid,
+            mr_mode,
             fabric: PhantomData,
         })
     }
+
+    /// The memory-registration mode this domain requires — the
+    /// `mr_mode` of the `fi_info` record it was opened from
+    /// ([`crate::info::MrMode`]). After a
+    /// [`FabricInfo::get_negotiated`](crate::info::FabricInfo::get_negotiated)
+    /// query this is the provider's surviving requirement set: the
+    /// caller ACKed every bit in it, so the domain's endpoints and
+    /// memory regions behave per those bits. The FI_MR_ENDPOINT check
+    /// lives here: `domain.mr_mode().contains(MrMode::ENDPOINT)` is
+    /// when [`crate::mr::Mr::bind_ep`] (bind → enable) is the
+    /// mandatory MR lifecycle — fi_mr(3): "Memory regions that are
+    /// registered with the provider are created in a disabled state
+    /// and must be bound to an endpoint prior to being enabled".
+    pub fn mr_mode(&self) -> MrMode {
+        self.mr_mode
+    }
+
     pub(crate) fn as_ptr(&self) -> *mut fi_sys::bindings::fid_domain {
         self.fid
     }

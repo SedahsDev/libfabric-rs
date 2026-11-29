@@ -8,7 +8,12 @@
 //! `fi_av_*`), [`cq`] (completion queues, `fi_cq_*`), [`ep`]
 //! (endpoints + tagged messaging, `fi_endpoint`/`fi_ep_bind`/
 //! `fi_enable`/`fi_tsend`/`fi_trecv`/`fi_tinject`), [`mr`] (memory
-//! regions, `fi_mr_reg`/`fi_mr_regattr`), [`rma`] (one-sided writes
+//! regions, `fi_mr_reg`/`fi_mr_regattr` — plus the CXI/Slingshot
+//! `FI_MR_ENDPOINT` path: the typed [`MrMode`] bits of
+//! `fi_domain_attr.mr_mode`, the ACK-negotiation of fi_mr(3) through
+//! [`FabricInfo::get_negotiated`], and the endpoint-bound region
+//! [`Mr::bind_ep`](mr::Mr::bind_ep) implementing fi_mr(3)'s
+//! bind-then-enable lifecycle), [`rma`] (one-sided writes
 //! and reads, `fi_write`/`fi_read`/`fi_inject_write`) and [`atomic`]
 //! (remote atomics, `fi_atomic`/`fi_fetch_atomic`/
 //! `fi_compare_atomic` + validity probes), [`cntr`] (completion
@@ -105,6 +110,15 @@
 //! use libfabric_rs::mr::Mr;
 //! fn assert_send<T: Send>() {}
 //! assert_send::<Mr<'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // MrEp is pinned !Send: an endpoint-bound MR inherits the bound
+//! // Ep's FI_THREAD_* contract (which thread may post through it),
+//! // so safe code must not move it across threads either.
+//! use libfabric_rs::mr::MrEp;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<MrEp<'static, 'static, 'static, 'static, 'static, 'static, 'static, 'static>>();
 //! ```
 //!
 //! ```compile_fail
@@ -268,7 +282,7 @@ pub use ep::Ep;
 pub use eq::{Eq, EqAttr, EqEntry, EqErrEntry, EqEvent, EqWait};
 pub use error::Error;
 pub use fabric::Fabric;
-pub use info::{FabricInfo, Info};
-pub use mr::{Mr, MrAccess, MrAttr};
+pub use info::{FabricInfo, Info, MrMode};
+pub use mr::{Mr, MrAccess, MrAttr, MrEp};
 pub use sep::{rx_addr, ScalableEp, SepRx, SepTx};
 pub use srx::Srx;

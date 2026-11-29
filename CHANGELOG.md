@@ -1,5 +1,97 @@
 # Changelog
 
+## v0.1.0-dev — CXI portability PR: FI_MR_ENDPOINT negotiation + endpoint-bound MRs
+
+The Slingshot portability PR: everything a `cxi`-provider domain
+demands of the MR surface, negotiated per the man pages, with the
+hardware-behavior claims explicitly split into probed-on-Beast and
+target-verified (Beast has no Cassini NIC — `fi_cxi(7)` facts are
+cited, never claimed as measured).
+
+### What fi_mr(3) actually says (the semantics this implements)
+
+FI_MR_ENDPOINT, quoted verbatim from the 1.22.0 man page: "This mode
+bit indicates that the provider associates memory regions with
+endpoints rather than domains. Memory regions that are registered
+with the provider are created in a disabled state and must be bound
+to an endpoint prior to being enabled. To bind the MR with an
+endpoint, the application must use fi_mr_bind(). To enable the
+memory region, the application must call fi_mr_enable()." Plus the
+negotiation protocol the same page defines: "By setting an mr_mode
+bit, the application has agreed to adjust its behavior as indicated.
+Importantly, applications that choose to support an mr_mode must be
+prepared to handle the case where the mr_mode is not required. A
+provider will clear an mr_mode bit if it is not needed." — and
+fi_cxi(7) v1.22.0: "The provider implements scalable memory
+registration. The provider requires FI_MR_ENDPOINT. FI_MR_ALLOCATED
+is required if ODP in not enabled or not desired. Client specified
+32-bit MR keys are the default unless FI_MR_PROV_KEY is specified."
+
+### Surface (greenfield additions; no breaking change was needed)
+
+- `info::MrMode`: typed `fi_domain_attr.mr_mode` bit set — all ten
+  1.22 bits (`LOCAL/RAW/VIRT_ADDR/ALLOCATED/PROV_KEY/MMU_NOTIFY/
+  RMA_EVENT/ENDPOINT/HMEM/COLLECTIVE`) plus the `BASIC`/`SCALABLE`
+  compat values (must-not-combine documented), `contains`/`intersects`/
+  `is_basic`/`is_scalable`, and a `Display` that decodes in the same
+  canonical ascending-bit order the probe prints.
+- `FabricInfo::get_negotiated(caps, supported_mr_modes)`: the fi_mr(3)
+  ACK path — hints whose `domain_attr.mr_mode` are exactly the bits
+  the app supports; providers clear what they don't need, and only
+  records whose requirements fit the ACK set come back.
+- `Info::mr_mode()` / `Info::mr_key_size()` (fi_domain(3): requested
+  keys must fit the reported size — CXI's are 32-bit).
+- `Domain::mr_mode()`: the domain remembers the requirement set of
+  the info it was opened from, so post-negotiation code can branch.
+- `Mr::bind_ep(&Ep) -> MrEp`: `fi_mr_bind(mr, ep, 0)` (flags 0 per
+  fi_mr(3) "When binding the memory region to an endpoint, flags
+  should be 0") + `fi_mr_enable` — consumes the `Mr`, returns an
+  `MrEp` borrowing the endpoint, so the MR-before-EP close order is
+  borrow-checked. New `fi_shim_mr_bind`/`fi_shim_mr_enable` shims
+  (the 1.22 inlines dispatch through `mr->fid.ops`).
+- `MrEp`: endpoint-scoped key/desc/len accessors; key documented as
+  valid only through the bound endpoint on FI_MR_ENDPOINT providers.
+  Pinned `!Send + !Sync` (compile_fail doctest + assert matrix).
+
+### Probed on Beast (1.22.0), committed probes
+
+- `probes/cxi_mode_probe.c` (new, the deliverable for CXI hosts —
+  header documents that Beast cannot run the CXI path): prints
+  fi_version, provider/domain/ep-type/caps/threading/progress, the
+  decoded mr_mode bits, mr_key_size/mr_cnt, the full
+  atomic/fetch/compare validity matrix on i64/u64/i32/u32, and
+  executes the live register→bind→enable→key-readback→close
+  sequence with openshmem-rs's `0x5EED0001` client key. Verified
+  runnable here against `tcp;ofi_rxm` (115 lines of reference
+  output; `mr_mode 0x0 [FI_MR_UNSPEC]`, `fi_mr_bind(ep) -38`,
+  key readback `0x5eed0001`, clean close).
+- Scratch-probe facts folded into the docs and tests: every installed
+  provider reports mr_mode 0 (shm and sm2 included — every enumerated
+  provider on this install) under NULL and caps-hinted queries; rxm clears every
+  acked bit it doesn't need (full-ACK and `ENDPOINT|ALLOCATED`-only
+  hints both return mr_mode 0 records); a `FI_MR_BASIC` hint
+  round-trips uncleaned (fi_mr(3): not cleared by the provider);
+  plain `tcp` and `tcp;ofi_rxm` both answer `-FI_ENOSYS` for
+  `fi_mr_bind`/`fi_mr_enable` and close the MR cleanly afterwards —
+  which pinned the loud-failure test. The stale doc claim that
+  plain tcp runs `FI_MR_BASIC`/`FI_MR_PROV_KEY` (contradicted: tcp
+  honors `requested_key`, measured) was corrected.
+
+### Target-verified (explicitly NOT claimed as measured)
+
+CXI's actual returned mr_mode bits, the on-hardware bind→enable→
+requested-key-equality, the Cassini AMO validity matrix, and the
+close of a bound MR on any FI_MR_ENDPOINT provider other than CXI
+(source-verified instead: 1.22.0 `cxip_mr_close` disables the MR and
+releases the endpoint reference; `cxip_mr_bind` requires an already-
+enabled endpoint and a not-yet-enabled, single-bound MR; fi_mr(3)
+permits `-FI_EBUSY` for associated MRs on other providers).
+
+### Gates
+
+fmt, clippy `-D warnings`, `RUSTDOCFLAGS=-D warnings cargo doc`,
+tests `--test-threads=1` — all green on Beast; CI on head.
+
 ## v0.1.0-dev — Atomic ops surface PR: bitwise + Min/Max AMOs, fetch swap, 32-bit datatypes
 
 A surface-extension PR, not a redesign: **no new shims** —
@@ -496,7 +588,10 @@ newline.
   freeing/mmapping under it UB. Honest `requested_key` docs: honored
   only by providers without `FI_MR_PROV_KEY` — verified on 1.22.0,
   `tcp;ofi_rxm` (mr_mode 0) returns the requested key as-is, `tcp`
-  (mr_mode FI_MR_BASIC) assigns its own.
+  (mr_mode FI_MR_BASIC) assigns its own. **[Correction, cxi-mode PR:
+  the `tcp` half of that sentence was a false measurement — plain
+  `tcp` on this install is mr_mode 0 and honors `requested_key`;
+  see the CXI portability section's re-probe.]**
 
 - **`rma`: one-sided reads and writes.** `Ep::write` / `Ep::read`
   (unsafe, per-op CONTRACT: buffer valid and untouched until the TX-CQ

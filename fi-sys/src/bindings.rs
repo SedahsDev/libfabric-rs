@@ -4568,6 +4568,16 @@ extern "C" {
     pub fn fi_shim_mr_key(mr: *mut fid_mr) -> u64;
 }
 extern "C" {
+    pub fn fi_shim_mr_bind(
+        mr: *mut fid_mr,
+        bfid: *mut fid,
+        flags: u64,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn fi_shim_mr_enable(mr: *mut fid_mr) -> ::std::os::raw::c_int;
+}
+extern "C" {
     pub fn fi_shim_write(
         ep: *mut fid_ep,
         buf: *const ::std::os::raw::c_void,
