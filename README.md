@@ -54,6 +54,80 @@ Note: `fi-sys` adds an rpath to `$FI_PREFIX/lib` for its own artifacts, but carg
 
 Note: ubuntu-24.04's `libfabric-dev` is 1.17.0 — below baseline; CI builds 1.22.0 from a sha256-pinned source tarball instead.
 
+## LTO-ready shims (opt-in)
+
+Most of libfabric's object API is `static inline` ops-table dispatch
+that bindgen cannot translate, so `fi-sys` calls it through a compiled C
+shim (`shim.c`: one extern wrapper per op, `extern fi_shim_*`). That
+reintroduces a call boundary the `static inline` keyword was there to
+remove. Cross-language LTO restores the **wrapper-boundary half** of the
+inline intent: with `FI_SHIM_LTO=1`, `fi-sys/build.rs` compiles
+`shim.c` with **clang `-flto -O3`** — LLVM bitcode — so a consumer that
+links with linker-plugin LTO can inline the shim body into the Rust
+caller. What LTO does **not** touch:
+
+- The **ops-table indirect dispatch** (`ep->tx->ops->send(...)`) is
+  libfabric's design — the provider is selected at runtime, and the
+  function-pointer hop stays no matter what the linker does.
+- The boundaries LTO removes here are the extern call to `fi_shim_*`
+  and its PLT/GOT entry (~1-3 ns per op).
+
+`FI_SHIM_LTO=1` requires a clang: `CC` is probed first, then `clang` on
+`PATH`. If only gcc is found the build **fails loudly** — `cross-language
+LTO needs clang (LLVM bitcode); gcc cannot merge with rustc` — and never
+falls back silently (a gcc-built shim is ELF machine code; the final
+link could not inline it and the "LTO build" would be a lie). The
+default path (no env) compiles the shim with byte-identical flags to
+before, honoring Cargo's `OPT_LEVEL` through `cc` as always — CI (Tier 0
+/ MSRV / Tier 1, no clang in those images) never sets `FI_SHIM_LTO`, so
+the default path is the only one CI exercises.
+
+The crate only makes the shims LTO-*ready*; the final link is a
+**consumer** setting (per the charter, no flags leak into the
+consumer's build). The verbatim recipe:
+
+```toml
+# consumer Cargo.toml — fat LTO so rustc's bitcode and the shim's
+# bitcode merge at the final link:
+[profile.release]
+lto = "fat"
+```
+
+```bash
+RUSTFLAGS='-Clinker-plugin-lto=yes -Clinker=clang -Clink-arg=-flto' FI_SHIM_LTO=1 cargo build --release
+```
+
+### Expected magnitude (stated honestly)
+
+- The win is the removal of one extern-call + PLT/GOT boundary per op:
+  **~1-3 ns**.
+- On `tcp;ofi_rxm` at **~9 µs/op** (see `BENCHES.md`) that is
+  unmeasurable noise — the gap there is provider emulation, not the
+  wrapper boundary.
+- On hardware providers (CXI) with **~1 µs ops** it is a few tenths of
+  a percent.
+- The **fat-LTO-across-Rust-crates** win (+19% measured on `gups` in
+  the earlier campaign) is already available to any consumer via
+  `lto = "fat"` alone — with or without this PR.
+
+### A/B runbook (Beast; pending clang install)
+
+`probes/lto_ab.sh` is the committed runbook — two `--target-dir`s (A =
+default gcc shims, B = `FI_SHIM_LTO=1` + the consumer LTO link), md5 the
+binaries **before** timing, interleaved reps, medians:
+
+```bash
+./probes/lto_ab.sh osu_atomic 20
+```
+
+Discipline (also in the script header): numbers only count when the
+**md5s differ** — identical md5 means the same binary, not an A/B.
+Expected honest result on `tcp;ofi_rxm`: **~no delta, disclosed as
+such** — the verdict measurement belongs on CXI hardware, which Beast
+does not have. Until clang is installed on Beast the script refuses to
+run and `FI_SHIM_LTO=1` fails loudly at the clang probe — that failure
+is the Beast-side test of the opt-in path itself.
+
 ## CXI / Slingshot portability (FI_MR_ENDPOINT)
 
 The CXI provider (Cray Slingshot: Rosetta switch + Cassini NIC) negotiates
