@@ -141,6 +141,16 @@ uint64_t fi_shim_mr_key(struct fid_mr *mr)
     return fi_mr_key(mr);
 }
 
+int fi_shim_mr_bind(struct fid_mr *mr, struct fid *bfid, uint64_t flags)
+{
+    return fi_mr_bind(mr, bfid, flags);
+}
+
+int fi_shim_mr_enable(struct fid_mr *mr)
+{
+    return fi_mr_enable(mr);
+}
+
 ssize_t fi_shim_write(struct fid_ep *ep, const void *buf, size_t len,
                       void *desc, fi_addr_t dest_addr, uint64_t addr,
                       uint64_t key, void *context)

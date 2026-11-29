@@ -36,6 +36,13 @@ mod asserts {
     // its registration and the provider's key maps are not promises a
     // wrapper can make thread-safe.
     assert_not_impl_any!(crate::mr::Mr<'static>: Send, Sync);
+    // CXI portability (Epic 7): the endpoint-bound MR carries the
+    // bound Ep's FI_THREAD_* contract on top of the MR's — same pin.
+    assert_not_impl_any!(
+        crate::mr::MrEp<'static, 'static, 'static, 'static, 'static, 'static, 'static, 'static>:
+            Send,
+            Sync
+    );
     // Epic 4 surface: Cntr/Srx/ScalableEp handles are bound by the
     // same discipline. The subtle ones: an Srx is *shared* across
     // endpoints (its whole point) — that is endpoint-sharing, not

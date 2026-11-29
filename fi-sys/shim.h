@@ -137,6 +137,21 @@ void *fi_shim_mr_desc(struct fid_mr *mr);
 /* The key a remote peer addresses this region with: fi_mr_key(). */
 uint64_t fi_shim_mr_key(struct fid_mr *mr);
 
+/* CXI portability (Epic 7) — the FI_MR_ENDPOINT data path (fi_mr.3):
+ * providers that associate memory regions with endpoints rather than
+ * domains (CXI requires it, fi_cxi.7) create MRs in a disabled state;
+ * the application must bind the MR to an endpoint (fi_mr_bind, flags 0
+ * — fi_mr.3: "When binding the memory region to an endpoint, flags
+ * should be 0") and then enable it (fi_mr_enable) before the region is
+ * usable. Both dispatch through mr->fid.ops like the raw inlines. */
+int fi_shim_mr_bind(struct fid_mr *mr, struct fid *bfid, uint64_t flags);
+
+/* Enable a memory region created in the disabled state: fi_mr_enable()
+ * (fi_control(mr, FI_ENABLE)). Probed on 1.22.0 tcp;ofi_rxm: rxm wires
+ * no MR bind/enable ops, so both calls answer -FI_ENOSYS there — the
+ * endpoint path only exists on providers that require FI_MR_ENDPOINT. */
+int fi_shim_mr_enable(struct fid_mr *mr);
+
 /* Remote write: fi_write(). Async: buf must stay valid until the send
  * completion is read from the bound transmit CQ. addr + key address the
  * peer's region (offset-based or virtual per the peer provider's
