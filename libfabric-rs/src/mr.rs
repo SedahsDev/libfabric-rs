@@ -99,9 +99,19 @@ impl MrAttr {
     /// The caller-requested MR key (`fi_mr_attr.requested_key`).
     /// Honored only by providers whose `mr_mode` does NOT include
     /// `FI_MR_PROV_KEY` — such providers assign their own key and
-    /// ignore this value (fi_mr.3). Verified on 1.22.0 `tcp;ofi_rxm`
-    /// (mr_mode 0): the requested key IS the key `fi_mr_key` returns;
-    /// `tcp` (mr_mode FI_MR_BASIC, FI_MR_PROV_KEY set) assigns its own.
+    /// ignore this value (fi_mr(3)). Probed on 1.22.0 (the Beast
+    /// `tcp;ofi_rxm` (mr_mode 0) and plain `tcp` (mr_mode 0 — the
+    /// NULL-hint, caps-hinted and provider-named queries all report 0)
+    /// both honor the request (`requested_key == fi_mr_key`); every
+    /// other enumerated provider also reports no `FI_MR_PROV_KEY`
+    /// (shm: `FI_MR_HMEM|FI_MR_VIRT_ADDR`, sm2: `FI_MR_HMEM`, the rest
+    /// 0), so the ignored-request path has no probe-able instance on
+    /// this install — it stays a man-page fact (fi_mr(3)) until a
+    /// `FI_MR_PROV_KEY` provider is probed on target hardware. CXI's
+    /// client-specified keys are 32-bit (fi_cxi(7): "Client specified
+    /// 32-bit MR keys are the default unless FI_MR_PROV_KEY is
+    /// specified") — keep client keys within 32 bits (e.g.
+    /// openshmem-rs's `0x5EED_0001` does) for Slingshot portability.
     pub fn requested_key(mut self, key: u64) -> MrAttr {
         self.requested_key = key;
         self
@@ -155,6 +165,22 @@ impl MrAttr {
 /// FFI-clobber reads of the peer-written target. Pinned `!Send + !Sync` (charter discipline,
 /// `src/threading_assert.rs`): no FI_THREAD_* promise is made, so safe
 /// code may not move or share an `Mr` across threads.
+///
+/// # FI_MR_ENDPOINT domains (CXI/Slingshot)
+///
+/// On domains whose `mr_mode` includes
+/// [`MrMode::ENDPOINT`](crate::info::MrMode::ENDPOINT) the provider
+/// "associates memory regions with endpoints rather than domains" and
+/// the region is **born disabled** (fi_mr(3), FI_MR_ENDPOINT):
+/// "Memory regions that are registered with the provider are created
+/// in a disabled state and must be bound to an endpoint prior to being
+/// enabled. To bind the MR with an endpoint, the application must use
+/// fi_mr_bind(). To enable the memory region, the application must
+/// call fi_mr_enable()." That lifecycle is [`Mr::bind_ep`], which
+/// consumes this `Mr` and returns an [`MrEp`] borrowing the endpoint:
+/// through safe code a `Mr` on such a domain either reaches
+/// `bind_ep` or is dropped closed — the `Mr` type alone makes no
+/// "usable" promise.
 pub struct Mr<'d> {
     fid: *mut fi_sys::bindings::fid_mr,
     len: usize,
@@ -255,6 +281,94 @@ impl<'d> Domain<'d> {
     }
 }
 
+impl<'d> Mr<'d> {
+    /// Bind this MR to `ep` and enable it — the FI_MR_ENDPOINT lifecycle
+    /// (fi_mr(3), quoted on [`Mr`]): `fi_mr_bind(mr, ep, 0)` then
+    /// `fi_mr_enable(mr)`. Consumes the `Mr` and returns an [`MrEp`]
+    /// that borrows both the domain and the endpoint, so the close
+    /// order (MR before endpoint) is borrow-checked, not hoped for.
+    ///
+    /// Call this on domains whose `mr_mode` includes
+    /// [`MrMode::ENDPOINT`](crate::info::MrMode::ENDPOINT) (CXI
+    /// requires it, fi_cxi(7)): there the region is born disabled and
+    /// "must be bound to an endpoint prior to being enabled" — the
+    /// key a peer uses is only valid through the bound endpoint. On
+    /// providers without the mode the call answers the provider's own
+    /// way: probed 1.22.0 `tcp;ofi_rxm` (mr_mode 0), `fi_mr_bind` and
+    /// `fi_mr_enable` both return `-FI_ENOSYS` (rxm wires no MR
+    /// bind/enable ops), leaving the plain `Mr` lifecycle the only
+    /// one that exists there.
+    ///
+    /// The endpoint must be **enabled** when the MR is bound to it —
+    /// this crate's [`Ep`](crate::ep::Ep) constructors always enable
+    /// (fi_endpoint → fi_ep_bind → fi_enable), which is why this
+    /// method takes the wrapper's post-enable type. (CXI 1.22 enforces
+    /// it: `cxip_mr_bind` answers `-FI_EINVAL` unless
+    /// `ep->ep_obj->enabled`, prov/cxi/src/cxip_mr.c.)
+    ///
+    /// Flags are 0, per fi_mr(3): "When binding the memory region to an
+    /// endpoint, flags should be 0."
+    ///
+    /// Error behavior: `self` is consumed on every path, so on `Err`
+    /// the region is closed (the MR freed, its key dead) — the error
+    /// says why the endpoint binding did not happen. Providers that
+    /// refuse to close an associated MR answer `-FI_EBUSY` from
+    /// `fi_close` (fi_mr(3)); CXI 1.22 does not (its `cxip_mr_close`
+    /// disables the MR and releases the endpoint reference,
+    /// prov/cxi/src/cxip_mr.c), and on rxm the binding never happens
+    /// (probed: `-FI_ENOSYS` before any association). Any other
+    /// FI_MR_ENDPOINT provider is target-verified (see
+    /// `probes/cxi_mode_probe.c`).
+    ///
+    /// SAFETY contract: as the registration constructors — the buffer
+    /// this `Mr` registered must outlive the returned `MrEp`; nothing
+    /// about the buffer changes at bind time.
+    pub fn bind_ep<'e, 'av, 'tx, 'rx, 'c, 'sr, 'eq>(
+        self,
+        ep: &'e crate::ep::Ep<'d, 'av, 'tx, 'rx, 'c, 'sr, 'eq>,
+    ) -> Result<MrEp<'d, 'e, 'av, 'tx, 'rx, 'c, 'sr, 'eq>, Error> {
+        // SAFETY: `self.fid` is the live owned MR handle; `ep.as_ptr`
+        // is the live enabled endpoint handle (borrowed for 'e, so it
+        // cannot drop while the returned MrEp lives); flags 0 is what
+        // fi_mr(3) specifies for endpoint bindings. fi_mr_bind only
+        // touches libfabric state through these two handles.
+        let rc = unsafe {
+            fi_sys::bindings::fi_shim_mr_bind(
+                self.fid,
+                ep.as_fid_ep() as *mut fi_sys::bindings::fid,
+                0,
+            )
+        };
+        // On error `self` (with the unbound MR) drops here: the close
+        // is clean because nothing is associated yet (rxm: -FI_ENOSYS,
+        // nothing bound at all; CXI: the bind was refused).
+        check(rc)?;
+        // SAFETY: `self.fid` is the live owned MR handle, now bound
+        // to `ep`; fi_mr_enable dispatches fi_control(FI_ENABLE) on
+        // it and takes no other arguments.
+        let rc = unsafe { fi_sys::bindings::fi_shim_mr_enable(self.fid) };
+        // On error the MR IS bound but not enabled. Dropping closes
+        // it: CXI 1.22's close handles a bound MR (cxip_mr_close
+        // disables + releases the ep ref); a provider whose close
+        // refuses associated MRs answers -FI_EBUSY there and the
+        // handle dies with the domain — disclosed in the method docs.
+        check(rc)?;
+        let ep_mr = MrEp {
+            fid: self.fid,
+            len: self.len,
+            _domain: PhantomData,
+            _ep: PhantomData,
+        };
+        // The handle now has exactly one owner (the MrEp); forget
+        // the consumed Mr so its Drop does not close it a second
+        // time. This is the standard consume-into-new-owner pattern
+        // for a Drop type — the error paths above keep `self` alive
+        // so its Drop is the single close there.
+        std::mem::forget(self);
+        Ok(ep_mr)
+    }
+}
+
 impl Mr<'_> {
     /// The provider-local memory descriptor (`fi_mr_desc` /
     /// `fid_mr.mem_desc`). This is the descriptor providers with
@@ -318,9 +432,96 @@ impl Drop for Mr<'_> {
     }
 }
 
+/// A memory region bound to (and enabled on) one endpoint — the
+/// [`MrMode::ENDPOINT`](crate::info::MrMode::ENDPOINT) data path,
+/// produced only by [`Mr::bind_ep`] (`fi_mr_bind` + `fi_mr_enable`,
+/// fi_mr(3)). The lifetimes pin the close order the mode demands: the
+/// region drops **before** the endpoint it is bound to and before the
+/// domain it was registered on, borrow-checked.
+///
+/// On the provider that requires this mode (fi_cxi(7)) the region is
+/// endpoint-scoped: "the provider associates memory regions with
+/// endpoints rather than domains" (fi_mr(3)), so the key [`MrEp::key`]
+/// returns is only usable by operations issued **through the bound
+/// endpoint** — a peer's RMA/atomic request must arrive on that
+/// endpoint's transport. The wrapper keeps the association honest at
+/// the lifetime level; which `Ep` a `key` value may be passed to is
+/// the caller's protocol (the key is a plain `u64` at the data-op
+/// surface).
+///
+/// SAFETY: as [`Mr`] — sole ownership of the `fid_mr`, closed exactly
+/// once in `Drop`; the registered buffer must outlive this handle and
+/// stay mapped (the `Mr` contract carries over unchanged), and remote
+/// writes are FFI-clobber reads (see `Mr`). Pinned `!Send + !Sync`
+/// (charter discipline, `src/threading_assert.rs`).
+pub struct MrEp<'d, 'e, 'av, 'tx, 'rx, 'c, 'sr, 'eq> {
+    fid: *mut fi_sys::bindings::fid_mr,
+    len: usize,
+    _domain: PhantomData<&'d Domain<'d>>,
+    _ep: PhantomData<&'e crate::ep::Ep<'d, 'av, 'tx, 'rx, 'c, 'sr, 'eq>>,
+}
+
+impl MrEp<'_, '_, '_, '_, '_, '_, '_, '_> {
+    /// The key a remote peer addresses this region with
+    /// (`fi_mr_key` / `fid_mr.key`) — the `mr_key` argument of the
+    /// RMA/atomic operations. Endpoint-scoped per the mode (see the
+    /// type docs): on CXI the key is only valid through the bound
+    /// endpoint, and a client-specified 32-bit key is the default
+    /// unless `FI_MR_PROV_KEY` was negotiated (fi_cxi(7)).
+    pub fn key(&self) -> u64 {
+        // SAFETY: `self.fid` is the live owned MR handle; fi_mr_key
+        // only reads the key field libfabric itself filled.
+        unsafe { fi_sys::bindings::fi_shim_mr_key(self.fid) }
+    }
+
+    /// The provider-local memory descriptor (`fi_mr_desc` /
+    /// `fid_mr.mem_desc`) — as [`Mr::desc`], never used by the remote
+    /// peer (it addresses the region by `remote_addr` + [`MrEp::key`]).
+    pub fn desc(&self) -> *mut c_void {
+        // SAFETY: `self.fid` is the live owned MR handle; fi_mr_desc
+        // only reads the mem_desc field libfabric itself filled.
+        unsafe { fi_sys::bindings::fi_shim_mr_desc(self.fid) }
+    }
+
+    /// The length this region registered (exactly the bytes the
+    /// registration was given) — as [`Mr::len`].
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True only if a zero-length region was registered (never, via
+    /// this crate's constructors — see [`Mr::is_empty`]).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for MrEp<'_, '_, '_, '_, '_, '_, '_, '_> {
+    fn drop(&mut self) {
+        if !self.fid.is_null() {
+            // SAFETY: `self.fid` is the handle the registration call
+            // returned; this type keeps sole ownership and closes it
+            // exactly once, here. The CONTRACT: no operation targeting
+            // this region is still in flight (as Mr). The borrow
+            // checker has already ordered this close before the bound
+            // endpoint's and the domain's. CXI 1.22's close releases
+            // the endpoint association itself (cxip_mr_close,
+            // prov/cxi/src/cxip_mr.c); fi_mr(3) warns that providers
+            // MAY answer -FI_EBUSY for an associated MR — no such
+            // provider is known to this crate (probed rxm: it never
+            // binds; -FI_ENOSYS — and closes cleanly).
+            unsafe {
+                fi_sys::bindings::fi_shim_close(self.fid as *mut fi_sys::bindings::fid);
+            }
+            self.fid = std::ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::info::FabricInfo;
     use crate::testing::with_ep_stack;
 
     /// fi_mr_reg registers and fi_mr_key/fi_mr_desc read back, on the
@@ -363,6 +564,68 @@ mod tests {
             let mr = dom.mr_regattr(&buf, &attr).expect("fi_mr_regattr failed");
             assert_eq!(mr.len(), 128);
             let _key = mr.key();
+        });
+    }
+
+    /// The domain remembers the mr_mode of the info it was opened
+    /// from: a domain built from a FI_MR_BASIC-forced record (the one
+    /// mode the provider does not clear, fi_mr(3)) must report BASIC
+    /// back through Domain::mr_mode. (The Beast-side providers all
+    /// negotiate to mr_mode 0 by default, so BASIC is the one
+    /// non-zero value this install can produce end-to-end; the
+    /// ENDPOINT-shaped value is exercised on fabricated bit sets in
+    /// the info tests and measured on hardware by
+    /// probes/cxi_mode_probe.c.)
+    #[test]
+    fn domain_remembers_negotiated_mr_mode() {
+        let list =
+            FabricInfo::get_negotiated(0, crate::info::MrMode::BASIC).expect("fi_getinfo failed");
+        let info = list.first();
+        assert!(info.mr_mode().is_basic());
+        let fabric = crate::fabric::Fabric::new(&info).expect("fi_fabric failed");
+        let dom = Domain::new(&fabric, &info).expect("fi_domain failed");
+        assert_eq!(dom.mr_mode(), info.mr_mode());
+        assert!(dom.mr_mode().is_basic());
+        assert!(dom.mr_mode().contains(crate::info::MrMode::BASIC));
+        assert!(!dom.mr_mode().contains(crate::info::MrMode::ENDPOINT));
+    }
+
+    /// The FI_MR_ENDPOINT data path on a provider that does not
+    /// require the mode: Mr::bind_ep must fail loudly, not pretend.
+    /// Probed on 1.22.0 (Beast): plain tcp and tcp;ofi_rxm wire no MR
+    /// bind/enable ops — fi_mr_bind(mr, ep, 0) and fi_mr_enable both
+    /// answer -FI_ENOSYS, and a subsequent fi_close(mr) is clean
+    /// (rc 0). The test pins that whole story through the wrapper:
+    /// the error is the probe's error, and the stack still drops
+    /// (the consumed Mr closed through its Drop).
+    #[test]
+    fn mr_bind_ep_answers_enosys_on_non_endpoint_provider() {
+        with_ep_stack(&crate::av::AvAttr::new(), |dom, _av, _tx, _rx, ep| {
+            assert!(
+                !dom.mr_mode().contains(crate::info::MrMode::ENDPOINT),
+                "test premise: this stack's provider does not require FI_MR_ENDPOINT (got {})",
+                dom.mr_mode()
+            );
+            let buf = [0u8; 64];
+            let mr = dom
+                .mr_reg(
+                    &buf,
+                    MrAccess::REMOTE_READ | MrAccess::REMOTE_WRITE | MrAccess::READ,
+                    7,
+                )
+                .expect("fi_mr_reg failed");
+            let err = match mr.bind_ep(ep) {
+                Ok(_) => panic!("bind_ep must fail on a provider without FI_MR_ENDPOINT ops"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err,
+                Error(-(fi_sys::bindings::FI_ENOSYS as i32)),
+                "expected -FI_ENOSYS, got {err}"
+            );
+            // The whole stack (including the ep the bind targeted)
+            // drops cleanly after the failed bind — the with_ep_stack
+            // harness running to completion is that assertion.
         });
     }
 }

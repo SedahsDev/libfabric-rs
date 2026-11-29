@@ -23,7 +23,9 @@ Two layers, per the charter:
 | Endpoints: `fi_endpoint`/`fi_ep_bind`/`fi_enable` (`Ep`, borrow-checked close order) | done |
 | Tagged messaging: `fi_tsend`/`fi_trecv`/`fi_tinject` with context correlation | done |
 | Hinted getinfo: `FabricInfo::get_with_caps` (`fi_allocinfo` + caps hints) + `Info::caps` | done |
+| mr_mode negotiation: `FabricInfo::get_negotiated` (fi_mr(3) ACK path) + typed `MrMode` bits (`FI_MR_LOCAL/RAW/VIRT_ADDR/ALLOCATED/PROV_KEY/MMU_NOTIFY/RMA_EVENT/ENDPOINT/HMEM/COLLECTIVE`, `BASIC`/`SCALABLE` compat) + `Info::mr_mode`/`mr_key_size` + `Domain::mr_mode` | done |
 | MRs: `fi_mr_reg`/`fi_mr_regattr` (`Mr`, access/key/desc accessors, borrow-checked close order) | done |
+| `FI_MR_ENDPOINT` data path: `Mr::bind_ep` (`fi_mr_bind` flags 0 + `fi_mr_enable`) → `MrEp` (endpoint-bound MR, MR-before-EP close order borrow-checked, endpoint-scoped key docs) | done — target-verified on CXI hardware (see below); on non-ENDPOINT providers it fails loudly (probed 1.22.0 tcp/tcp;ofi_rxm: `-FI_ENOSYS`) |
 | RMA: `fi_write`/`fi_read`/`fi_inject_write` (remote_addr + mr_key model, per-op CONTRACTs) | done |
 | Atomics: `fi_atomic`/`fi_fetch_atomic`/`fi_compare_atomic` + `fi_*_atomicvalid` (typed i32/i64/u32/u64 surface; ops Write/Add/Min/Max/Bor/Band/Bxor, plus Read in the fetch family; swaps in the compare family; probed-valid but unwrapped: Prod, Lor/Land/Lxor, Cswap_ne/Mswap and the ordered swaps Cswap_le/Cswap_lt/Cswap_ge/Cswap_gt) | done |
 | Counters: `fi_cntr_open` + add/set/read/readerr/wait (`Cntr`, threshold semantics, multi-ep binding) | done |
@@ -51,6 +53,53 @@ Note: `fi-sys` adds an rpath to `$FI_PREFIX/lib` for its own artifacts, but carg
 `FI_GENERATE_BINDINGS=1` regenerates bindings into `OUT_DIR` via bindgen (needs `libclang`); the default build uses the committed `src/bindings.rs` and never needs bindgen.
 
 Note: ubuntu-24.04's `libfabric-dev` is 1.17.0 — below baseline; CI builds 1.22.0 from a sha256-pinned source tarball instead.
+
+## CXI / Slingshot portability (FI_MR_ENDPOINT)
+
+The CXI provider (Cray Slingshot: Rosetta switch + Cassini NIC) negotiates
+differently from the software providers this crate is developed against —
+fi_cxi(7), v1.22.0: "The provider implements scalable memory registration.
+The provider requires FI_MR_ENDPOINT. FI_MR_ALLOCATED is required if ODP
+in not enabled or not desired. Client specified 32-bit MR keys are the
+default unless FI_MR_PROV_KEY is specified." The wrapper surfaces that
+contract without claiming any hardware behavior it could not measure:
+
+- **What is negotiated.** `FabricInfo::get_negotiated(caps, supported_mr_modes)`
+  sets the hints' `domain_attr.mr_mode` to the bits the app ACKs — fi_mr(3):
+  "By setting an mr_mode bit, the application has agreed to adjust its
+  behavior as indicated. ... A provider will clear an mr_mode bit if it is
+  not needed." Returned records carry only requirement bits inside the
+  ACKed set (asserted by tests on every record); `Info::mr_mode` /
+  `Info::mr_key_size` / `Domain::mr_mode` expose what survived. An app that
+  needs its `requested_key` honored acks everything **except**
+  `FI_MR_PROV_KEY`; a Slingshot-ready app acks at least
+  `FI_MR_ENDPOINT | FI_MR_ALLOCATED`.
+- **What the data path does.** Per fi_mr(3) FI_MR_ENDPOINT, MRs on such
+  domains "are created in a disabled state and must be bound to an endpoint
+  prior to being enabled": `Mr::bind_ep(&ep)` performs
+  `fi_mr_bind(mr, ep, 0)` + `fi_mr_enable(mr)` and returns an `MrEp`
+  borrowing the endpoint — the MR-before-endpoint close order is
+  borrow-checked, and CXI 1.22's `cxip_mr_close` releases the binding
+  itself (source-verified, prov/cxi/src/cxip_mr.c). The key is
+  endpoint-scoped: it is only usable through the bound endpoint.
+- **What the probe measures.** `probes/cxi_mode_probe.c` (default provider
+  `cxi`; on Beast pass `tcp;ofi_rxm`) prints the runtime fi_version, the
+  record's threading/progress/caps, the decoded mr_mode bits, mr_key_size,
+  the fi_atomicvalid/fi_fetch_atomicvalid/fi_compare_atomicvalid matrix
+  for i64/u64/i32/u32, and executes the live register→bind→enable→
+  key-readback→close sequence with client key `0x5EED0001` (openshmem-rs's
+  heap key, inside CXI's 32-bit client keys).
+- **What is Beast-verified.** The negotiation contract end-to-end (every
+  installed provider returns requirement sets inside the ACKed bits;
+  `FI_MR_BASIC` round-trips uncleaned; rxm clears acked bits it does not
+  need), the decoded-`mr_mode` surface, and the loud failure of `bind_ep`
+  on non-ENDPOINT providers (`-FI_ENOSYS`, MR closes cleanly).
+- **What remains target-verified (no Cassini on Beast).** CXI's actual
+  returned mr_mode bits (fi_cxi(7) says ENDPOINT required, ALLOCATED
+  unless ODP — measure, don't trust prose), the bind→enable→key equality
+  on hardware, the AMO matrix on Cassini, and `fi_close` of a bound MR
+  on any FI_MR_ENDPOINT provider other than CXI (fi_mr(3) allows
+  `-FI_EBUSY` for associated MRs; no such provider is known).
 
 ## Version support
 
