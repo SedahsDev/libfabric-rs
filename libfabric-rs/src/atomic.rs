@@ -424,10 +424,12 @@ impl Ep<'_, '_, '_, '_, '_, '_, '_> {
     /// Probe a comparing pair (`fi_compare_atomicvalid`). Observed on
     /// 1.22.0 `tcp;ofi_rxm` (probes/atomic_ops_probe.c), identical in
     /// shape on all four datatypes: Cswap supported (max_count 1018
-    /// on the 64-bit types, 2036 on the 32-bit ones); the probed
-    /// swap neighbours Cswap_ne (`FI_CSWAP_NE`) and Mswap
-    /// (`FI_MSWAP`) are also valid but unwrapped (no consumer); every
-    /// non-compare op is rejected in this family.
+    /// on the 64-bit types, 2036 on the 32-bit ones). Unwrapped but
+    /// also valid per the Epic 3 probe: Cswap_ne (`FI_CSWAP_NE`),
+    /// Mswap (`FI_MSWAP`), and the ordered swaps Cswap_le/lt/ge/gt
+    /// (`FI_CSWAP_LE/LT/GE/GT` — recorded there, not re-measured by
+    /// this PR's probe) — this is NOT a closed list of the valid
+    /// compare ops; every non-compare op is rejected in this family.
     pub fn compare_atomic_valid<T: AtomicElem>(&self, op: CompareAtomicOp) -> Result<usize, Error> {
         let mut count: usize = 0;
         // SAFETY: as for atomic_valid; fi_compare_atomicvalid only
