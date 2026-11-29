@@ -25,7 +25,7 @@ Two layers, per the charter:
 | Hinted getinfo: `FabricInfo::get_with_caps` (`fi_allocinfo` + caps hints) + `Info::caps` | done |
 | MRs: `fi_mr_reg`/`fi_mr_regattr` (`Mr`, access/key/desc accessors, borrow-checked close order) | done |
 | RMA: `fi_write`/`fi_read`/`fi_inject_write` (remote_addr + mr_key model, per-op CONTRACTs) | done |
-| Atomics: `fi_atomic`/`fi_fetch_atomic`/`fi_compare_atomic` + `fi_*_atomicvalid` (typed i64/u64 surface) | done |
+| Atomics: `fi_atomic`/`fi_fetch_atomic`/`fi_compare_atomic` + `fi_*_atomicvalid` (typed i32/i64/u32/u64 surface; ops Write/Add/Min/Max/Bor/Band/Bxor, plus Read in the fetch family; swaps in the compare family; probed-valid but unwrapped: Prod, Lor/Land/Lxor, Cswap_ne/Mswap and the ordered swaps Cswap_le/Cswap_lt/Cswap_ge/Cswap_gt) | done |
 | Counters: `fi_cntr_open` + add/set/read/readerr/wait (`Cntr`, threshold semantics, multi-ep binding) | done |
 | Shared Rx contexts: `fi_srx_context` + `Srx::trecv` (one queue bound to many endpoints, probed provider matrix) | done |
 | Scalable endpoints: `fi_scalable_ep` + `fi_tx_context`/`fi_rx_context` + `fi_rx_addr` addressing (probed matrix; live on `sockets`) | done |
