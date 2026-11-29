@@ -103,9 +103,8 @@ impl MrAttr {
     /// `tcp;ofi_rxm` (mr_mode 0) and plain `tcp` (mr_mode 0 — the
     /// NULL-hint, caps-hinted and provider-named queries all report 0)
     /// both honor the request (`requested_key == fi_mr_key`); every
-    /// other enumerated provider also reports no `FI_MR_PROV_KEY`
-    /// (shm: `FI_MR_HMEM|FI_MR_VIRT_ADDR`, sm2: `FI_MR_HMEM`, the rest
-    /// 0), so the ignored-request path has no probe-able instance on
+    /// other enumerated provider also reports mr_mode 0 (no
+    /// `FI_MR_PROV_KEY` — shm and sm2 included), so the ignored-request path has no probe-able instance on
     /// this install — it stays a man-page fact (fi_mr(3)) until a
     /// `FI_MR_PROV_KEY` provider is probed on target hardware. CXI's
     /// client-specified keys are 32-bit (fi_cxi(7): "Client specified

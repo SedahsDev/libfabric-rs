@@ -66,8 +66,8 @@ is required if ODP in not enabled or not desired. Client specified
   output; `mr_mode 0x0 [FI_MR_UNSPEC]`, `fi_mr_bind(ep) -38`,
   key readback `0x5eed0001`, clean close).
 - Scratch-probe facts folded into the docs and tests: every installed
-  provider reports mr_mode 0 (shm `FI_MR_HMEM|FI_MR_VIRT_ADDR`, sm2
-  `FI_MR_HMEM`) under NULL and caps-hinted queries; rxm clears every
+  provider reports mr_mode 0 (shm and sm2 included — every enumerated
+  provider on this install) under NULL and caps-hinted queries; rxm clears every
   acked bit it doesn't need (full-ACK and `ENDPOINT|ALLOCATED`-only
   hints both return mr_mode 0 records); a `FI_MR_BASIC` hint
   round-trips uncleaned (fi_mr(3): not cleared by the provider);
@@ -588,7 +588,10 @@ newline.
   freeing/mmapping under it UB. Honest `requested_key` docs: honored
   only by providers without `FI_MR_PROV_KEY` — verified on 1.22.0,
   `tcp;ofi_rxm` (mr_mode 0) returns the requested key as-is, `tcp`
-  (mr_mode FI_MR_BASIC) assigns its own.
+  (mr_mode FI_MR_BASIC) assigns its own. **[Correction, cxi-mode PR:
+  the `tcp` half of that sentence was a false measurement — plain
+  `tcp` on this install is mr_mode 0 and honors `requested_key`;
+  see the CXI portability section's re-probe.]**
 
 - **`rma`: one-sided reads and writes.** `Ep::write` / `Ep::read`
   (unsafe, per-op CONTRACT: buffer valid and untouched until the TX-CQ
