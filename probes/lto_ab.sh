@@ -6,9 +6,10 @@
 #
 # Three arms, so the shim effect is isolated from Rust-side fat LTO:
 # A0 = default build: gcc shims (ELF), no LTO — what consumers get today.
-# A1 = CONTROL: gcc shims + Rust fat LTO (CARGO_PROFILE_RELEASE_LTO=fat).
-#      Without this arm, B-vs-A0 would credit the shims with the Rust-side
-#      fat-LTO win (a separate, independent consumer setting).
+# A1 = CONTROL: gcc shims + B's EXACT link (the RUSTFLAGS + fat below).
+#      Only the shim compiler differs from B, and gcc ELF shims cannot be
+#      inlined into bitcode, so B vs A1 isolates the shim inlining from
+#      both the Rust-side fat LTO and the lld/linker-plugin change.
 # B  = LTO-ready shims (clang -flto=full -O3, LLVM bitcode) + the consumer-side
 #     link that makes cross-language inlining actually happen:
 #     RUSTFLAGS='-Clinker-plugin-lto=yes -Clink-arg=-fuse-ld=lld'
@@ -89,8 +90,13 @@ export FI_PROVIDER="${FI_PROVIDER:-tcp;ofi_rxm}"
 echo "== A0: default shims (default cc = gcc), no LTO =="
 env -u CC cargo build --release -p bench --bin "$BIN" --target-dir target-lto-a0
 
-echo "== A1: CONTROL — default shims (default cc = gcc) + Rust fat LTO =="
-env -u CC CARGO_PROFILE_RELEASE_LTO=fat \
+# A1 gets the IDENTICAL link pipeline as B (linker-plugin LTO, lld, fat)
+# — only the shim compiler differs. gcc ELF shims cannot be inlined into
+# bitcode, so B vs A1 isolates the shim inlining from the linker change.
+echo "== A1: CONTROL — default shims (default cc = gcc) + B's exact LTO link =="
+env -u CC \
+    RUSTFLAGS='-Clinker-plugin-lto=yes -Clink-arg=-fuse-ld=lld' \
+    CARGO_PROFILE_RELEASE_LTO=fat \
     cargo build --release -p bench --bin "$BIN" --target-dir target-lto-a1
 
 echo "== B: LTO-ready shims (clang bitcode) + consumer LTO link =="
@@ -185,6 +191,9 @@ delta() {  # $1=new $2=base $3=label ; rate: higher is better
 # detectable effect", never as a win.
 paired() {  # $1=new-arm $2=base-arm
     awk -v n="${RATES[$1]}" -v b="${RATES[$2]}" 'BEGIN{
+        # Ties (x == y) count as NOT faster and n is not reduced: stricter
+        # than the classical sign test (which drops ties), so it can never
+        # manufacture a significant win. Full-precision rates rarely tie.
         k = split(n, x, " "); split(b, y, " "); w = 0;
         for (i = 1; i <= k; i++) if (x[i] + 0 > y[i] + 0) w++;
         # exact two-sided binomial(k, 1/2) tail, iterative comb in doubles
@@ -199,7 +208,7 @@ paired() {  # $1=new-arm $2=base-arm
 }
 delta "${MR[b]}" "${MR[a1]}" "SHIM LTO (B vs A1 — the number this runbook exists for)"
 paired b a1
-delta "${MR[a1]}" "${MR[a0]}" "Rust fat LTO alone (A1 vs A0 — context, not the shims)"
+delta "${MR[a1]}" "${MR[a0]}" "Rust fat LTO + lld plugin link (A1 vs A0 — context, not the shims)"
 paired a1 a0
 echo "Record these WITH the md5s + inlining witness above. Expected on tcp;ofi_rxm:"
 echo "~no shim delta (disclosed); the verdict measurement belongs on CXI hardware."

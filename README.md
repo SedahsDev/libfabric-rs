@@ -140,7 +140,7 @@ separate `--target-dir`s so the shim effect is isolated from Rust-side
 fat LTO:
 
 - **A0**: default gcc shims, no LTO (what consumers get today)
-- **A1** (control): gcc shims + `CARGO_PROFILE_RELEASE_LTO=fat`
+- **A1** (control): gcc shims + **B's exact link** (`-Clinker-plugin-lto=yes`, lld, fat). Only the shim compiler differs, and gcc ELF shims can't be inlined into bitcode.
 - **B**: `FI_SHIM_LTO=1` + the consumer LTO link above
 
 ```bash
@@ -158,16 +158,22 @@ paired sign test; a delta that isn't significant is printed as *no
 detectable effect*.
 
 **Measured on Beast** (Debian clang 22.1.8 vs rustc 1.96.0 / LLVM
-22.1.2, `tcp;ofi_rxm`, `osu_atomic`, 41 interleaved reps):
+22.1.2, `tcp;ofi_rxm`, `osu_atomic`, 41 interleaved reps per execution):
 
 - **Inlining witnessed:** `fi_shim_*` text symbols A1 = 17 → B = 0; the
-  shim archive in B is LLVM IR bitcode.
-- **Shim LTO (B vs A1), three separate executions of the script (41 reps each):** +0.69% (B faster in
-  25/41 paired reps, p = 0.21), −0.17%, +0.43% (20/41, p = 1.00). The sign
-  flips between runs, and each delta is inside B's ~1.6% interquartile
-  range. **No detectable effect.**
-- **Rust fat LTO alone (A1 vs A0):** +0.15% (p = 0.76), +0.12%, −0.10%
-  (p = 0.76). Also no detectable effect on this provider.
+  shim archive in B is LLVM IR bitcode, and B's hot loop calls the
+  provider op through the ops table directly
+  (`mov 0x40(%rdi),%rax; call *0x8(%rax)`), with no thunk.
+- **Current control (A1 = B's exact link), one execution, machine
+  under load** (load ~9; local LLM inference running): B vs A1 +0.17%,
+  B faster in 24/41 paired reps, p = 0.35. **No detectable effect.**
+- **Earlier control (A1 = fat LTO with the default linker), three
+  executions on a quiet machine:** B vs A1 +0.69% (25/41, p = 0.21),
+  −0.17%, +0.43% (20/41, p = 1.00). The sign flips. That control
+  differed from B in both shim inlining and linker, so these runs bound
+  the two effects together, and the combined effect was null too.
+- **Context (A1 vs A0):** +0.15% (p = 0.76), −0.10% (p = 0.76), −0.64%
+  under load (p = 0.21). Nothing either.
 
 As predicted: the inlining is real, but a few ns per op can't be seen
 under `tcp;ofi_rxm`'s ~4.9 µs software-emulated atomics. The verdict
