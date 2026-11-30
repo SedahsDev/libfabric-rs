@@ -1,2 +1,4 @@
 /target
 Cargo.lock.bak
+# probes/lto_ab.sh per-arm target dirs
+/target-lto-*/

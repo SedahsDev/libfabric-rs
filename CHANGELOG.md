@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.1.0-dev — LTO A/B runbook: CC-aware, isolated control arm, measured on Beast
+
+- **`probes/lto_ab.sh` honors `CC`.** The first word of `CC` is used,
+  else `clang` on PATH, and `--version` must say clang. Debian's
+  versioned package installs only `clang-22`, which the old
+  `command -v clang` check rejected. One difference from
+  `fi-sys/build.rs`: build.rs falls back to PATH `clang` when `CC` isn't
+  clang, but the script refuses, so an A/B never runs against a
+  compiler you didn't name.
+- **Isolated control arm.** A1 = gcc shims + B's exact link
+  (linker-plugin LTO, lld, fat), so B vs A1 differs only in the shim
+  compiler. The first version of A1 used the default linker; the gate
+  review caught that it still mixed in the linker change. `CC` is
+  stripped for the A0/A1 builds: it was being inherited and silently
+  clang-compiling the "gcc" controls (caught in the first run by md5
+  mismatch against hand builds). The A0/A1 shim `.comment` is checked
+  for GCC, and with `|| true` that check aborts loudly instead of dying
+  silently under pipefail. `REPS` must be a positive integer.
+- **Inlining witness before timing:** B must have zero `fi_shim_*`
+  symbols while A1 has them, else abort.
+- **Full-precision comparator.** The bench's `aggregate` ops/us replaces
+  the 3-decimal window median, which quantizes at ~0.5%, ten times the
+  expected effect. The window median is kept as a secondary readout.
+- **Paired sign test.** The script prints per-rep wins and an exact
+  two-sided p. Ties count as not-faster with n unreduced, which is
+  stricter than the classical test. A non-significant delta is reported as
+  *no detectable effect*.
+- **Measured (Beast, clang 22.1.8 / LLVM 22.1.2, `tcp;ofi_rxm`,
+  `osu_atomic`, 41 reps per execution):** inlining witnessed (17 → 0
+  shim symbols; the provider op is called from the ops table in the
+  Rust caller). Current control, one execution under load: B vs A1
+  +0.17% (24/41, p = 0.35). Earlier control (default linker), three
+  quiet executions: +0.69% (p = 0.21), −0.17%, +0.43% (p = 1.00).
+  **No detectable effect.** The CXI measurement remains target-verified.
+
 ## v0.1.0-dev — LTO-ready shims PR: FI_SHIM_LTO opt-in cross-language LTO
 
 **LTO-ready, opt-in, target-verified — the Beast A/B is pending the
