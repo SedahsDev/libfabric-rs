@@ -62,6 +62,7 @@ set -euo pipefail
 
 BIN="${1:?usage: lto_ab.sh <bench-binary-name> [reps]}"
 REPS="${2:-20}"
+case "$REPS" in ''|*[!0-9]*|0) echo "reps must be a positive integer (got '$REPS')" >&2; exit 2;; esac
 
 # Honor CC (first word — CC may carry flags), else clang on PATH; the
 # --version must say clang. Mirrors fi-sys/build.rs's probe.
@@ -117,8 +118,10 @@ fi
 echo "== shim compiler witness: A0/A1 shim objects must NOT be clang/bitcode =="
 for arm in a0 a1; do
     a=$(find "target-lto-$arm/release/build" -name libfishim.a | head -1)
-    c=$(readelf -p .comment "$a" 2>/dev/null | grep -oiE 'GCC: \([^)]*\) [0-9.]+|clang version [0-9.]+' | sort -u | tr '\n' ' ')
-    echo "$arm shim: ${c:-?}"
+    c=$(readelf -p .comment "$a" 2>/dev/null | grep -oiE 'GCC: \([^)]*\) [0-9.]+|clang version [0-9.]+' | sort -u | tr '\n' ' ' || true)
+    # (|| true: under pipefail a no-match grep would kill the script
+    # SILENTLY here; the case below must be the one that aborts, loudly.)
+    echo "$arm shim: ${c:-? (no GCC/clang .comment found)}"
     case "$c" in *GCC*) ;; *) echo "$arm shim not gcc-built — control arm invalid. Aborting." >&2; exit 1;; esac
 done
 
