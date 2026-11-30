@@ -133,23 +133,52 @@ for LLVM 22, or point `CC` at one — not `apt install clang`.
   the earlier campaign) is already available to any consumer via
   `lto = "fat"` alone — with or without this PR.
 
-### A/B runbook (Beast; pending clang install)
+### A/B runbook + the measured Beast result
 
-`probes/lto_ab.sh` is the committed runbook — two `--target-dir`s (A =
-default gcc shims, B = `FI_SHIM_LTO=1` + the consumer LTO link), md5 the
-binaries **before** timing, interleaved reps, medians:
+`probes/lto_ab.sh` is the committed runbook. It builds three arms in
+separate `--target-dir`s so the shim effect is isolated from Rust-side
+fat LTO:
+
+- **A0**: default gcc shims, no LTO (what consumers get today)
+- **A1** (control): gcc shims + **B's exact link** (`-Clinker-plugin-lto=yes`, lld, fat). Only the shim compiler differs, and gcc ELF shims can't be inlined into bitcode.
+- **B**: `FI_SHIM_LTO=1` + the consumer LTO link above
 
 ```bash
-./probes/lto_ab.sh osu_atomic 20
+CC=clang-22 ./probes/lto_ab.sh osu_atomic 41
 ```
 
-Discipline (also in the script header): numbers only count when the
-**md5s differ** — identical md5 means the same binary, not an A/B.
-Expected honest result on `tcp;ofi_rxm`: **~no delta, disclosed as
-such** — the verdict measurement belongs on CXI hardware, which Beast
-does not have. Until clang is installed on Beast the script refuses to
-run and `FI_SHIM_LTO=1` fails loudly at the clang probe — that failure
-is the Beast-side test of the opt-in path itself.
+Before any timing it md5s all three binaries (must differ), checks that the
+A0/A1 shims are really gcc-built (`.comment`; a `CC=clang-22` on the
+command line is stripped for those builds), and checks that **inlining
+happened**: B must have zero `fi_shim_*` symbols while A1 still has
+them. Then it runs interleaved reps (A0, A1, B, …) and compares medians
+of the bench's full-precision `aggregate` rate (wall time is mostly
+PE spawn and fabric setup and would bury the effect). Finally it runs a
+paired sign test; a delta that isn't significant is printed as *no
+detectable effect*.
+
+**Measured on Beast** (Debian clang 22.1.8 vs rustc 1.96.0 / LLVM
+22.1.2, `tcp;ofi_rxm`, `osu_atomic`, 41 interleaved reps per execution):
+
+- **Inlining witnessed:** `fi_shim_*` text symbols A1 = 17 → B = 0; the
+  shim archive in B is LLVM IR bitcode, and B's hot loop calls the
+  provider op through the ops table directly
+  (`mov 0x40(%rdi),%rax; call *0x8(%rax)`), with no thunk.
+- **Current control (A1 = B's exact link), one execution, machine
+  under load** (load ~9; local LLM inference running): B vs A1 +0.17%,
+  B faster in 24/41 paired reps, p = 0.35. **No detectable effect.**
+- **Earlier control (A1 = fat LTO with the default linker), three
+  executions on a quiet machine:** B vs A1 +0.69% (25/41, p = 0.21),
+  −0.17%, +0.43% (20/41, p = 1.00). The sign flips. That control
+  differed from B in both shim inlining and linker, so these runs bound
+  the two effects together, and the combined effect was null too.
+- **Context (A1 vs A0):** +0.15% (p = 0.76), −0.10% (p = 0.76), −0.64%
+  under load (p = 0.21). Nothing either.
+
+As predicted: the inlining is real, but a few ns per op can't be seen
+under `tcp;ofi_rxm`'s ~4.9 µs software-emulated atomics. The verdict
+measurement belongs on CXI hardware, which Beast doesn't have. Run the
+same command there.
 
 ## CXI / Slingshot portability (FI_MR_ENDPOINT)
 
