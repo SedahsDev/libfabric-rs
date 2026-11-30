@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.1.0-dev — LTO A/B runbook: CC-aware, isolated control arm, measured on Beast
+
+- **`probes/lto_ab.sh` honors `CC`.** The first word of `CC` is used,
+  else `clang` on PATH, and `--version` must say clang (the same probe as
+  `fi-sys/build.rs`). Debian's versioned package installs only
+  `clang-22`, which the old `command -v clang` check rejected.
+- **Isolated control arm.** A1 = gcc shims + Rust fat LTO, so the shim
+  number is B vs A1, not B vs a no-LTO build that would credit the
+  shims with Rust-side LTO. `CC` is stripped for the A0/A1 builds: it was
+  being inherited and silently clang-compiling the "gcc" controls (caught
+  in the first run by md5 mismatch against hand builds). The script now
+  checks the A0/A1 shim `.comment` for GCC.
+- **Inlining witness before timing:** B must have zero `fi_shim_*`
+  symbols while A1 has them, else abort.
+- **Full-precision comparator.** The bench's `aggregate` ops/us replaces
+  the 3-decimal window median, which quantizes at ~0.5%, ten times the
+  expected effect. The window median is kept as a secondary readout.
+- **Paired sign test.** The script prints per-rep wins and an exact
+  two-sided p; a non-significant delta is reported as *no detectable
+  effect*.
+- **Measured (Beast, clang 22.1.8 / LLVM 22.1.2, `tcp;ofi_rxm`,
+  `osu_atomic`, 41 reps x 3 independent runs):** inlining witnessed
+  (17 → 0 shim symbols). B vs A1: +0.69% (25/41, p = 0.21), −0.17%,
+  +0.43% (20/41, p = 1.00). The sign flips, so: **no detectable effect**.
+  A1 vs A0: +0.15% / +0.12% / −0.10%, also none. The CXI measurement remains target-verified.
+
 ## v0.1.0-dev — LTO-ready shims PR: FI_SHIM_LTO opt-in cross-language LTO
 
 **LTO-ready, opt-in, target-verified — the Beast A/B is pending the
