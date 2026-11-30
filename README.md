@@ -162,7 +162,7 @@ detectable effect*.
 
 - **Inlining witnessed:** `fi_shim_*` text symbols A1 = 17 → B = 0; the
   shim archive in B is LLVM IR bitcode.
-- **Shim LTO (B vs A1), three independent runs:** +0.69% (B faster in
+- **Shim LTO (B vs A1), three separate executions of the script (41 reps each):** +0.69% (B faster in
   25/41 paired reps, p = 0.21), −0.17%, +0.43% (20/41, p = 1.00). The sign
   flips between runs, and each delta is inside B's ~1.6% interquartile
   range. **No detectable effect.**

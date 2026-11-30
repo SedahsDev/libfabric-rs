@@ -21,7 +21,7 @@
   two-sided p; a non-significant delta is reported as *no detectable
   effect*.
 - **Measured (Beast, clang 22.1.8 / LLVM 22.1.2, `tcp;ofi_rxm`,
-  `osu_atomic`, 41 reps x 3 independent runs):** inlining witnessed
+  `osu_atomic`, 41 reps per execution, 3 separate executions of the script):** inlining witnessed
   (17 → 0 shim symbols). B vs A1: +0.69% (25/41, p = 0.21), −0.17%,
   +0.43% (20/41, p = 1.00). The sign flips, so: **no detectable effect**.
   A1 vs A0: +0.15% / +0.12% / −0.10%, also none. The CXI measurement remains target-verified.
