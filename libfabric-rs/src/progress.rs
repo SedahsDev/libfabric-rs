@@ -52,8 +52,8 @@
 //! use std::sync::atomic::{AtomicBool, Ordering};
 //! use std::time::Duration;
 //!
-//! let list = FabricInfo::get_with_hints(&Hints::new().threading(Threading::Safe))
-//!     .expect("fi_getinfo");
+//! let hints = Hints::new().provider("tcp;ofi_rxm").threading(Threading::Safe);
+//! let list = FabricInfo::get_with_hints(&hints).expect("fi_getinfo");
 //! let info = list.first();
 //! let fabric = Fabric::new(&info).expect("fi_fabric");
 //! let domain = Domain::new(&fabric, &info).expect("fi_domain");

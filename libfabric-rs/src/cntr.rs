@@ -221,6 +221,8 @@ impl Default for CntrAttr {
 ///
 /// SAFETY: this type KEEPS sole ownership of the `fid_cntr` returned
 /// by `fi_cntr_open` — closed exactly once, in `Drop`, via `fi_close` —
+/// the identity of its domain's `fid_domain` (compared, never
+/// dereferenced, by [`Domain::progress_handle`]),
 /// and a borrow of the [`Domain`] it was opened on, so the close order
 /// (counter before domain) is borrow-checked. The CONTRACT it demands:
 /// no endpoint may still be bound to this counter when it drops —
@@ -229,7 +231,10 @@ impl Default for CntrAttr {
 /// associated returns `-FI_EBUSY`. Pinned `!Send + !Sync` (charter
 /// discipline, `src/threading_assert.rs`): no FI_THREAD_* promise is
 /// made about the counter's update paths, so safe code may not move or
-/// share a `Cntr` across threads.
+/// share a `Cntr` across threads. The one cross-thread use is a
+/// [`ProgressHandle`](crate::progress::ProgressHandle) that borrows the
+/// counter and only calls `fi_cntr_read`, handed out on an
+/// `FI_THREAD_SAFE` domain only.
 pub struct Cntr<'d> {
     fid: *mut fi_sys::bindings::fid_cntr,
     /// The `fid_domain` this counter was opened on (identity only,

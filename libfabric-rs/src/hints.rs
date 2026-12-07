@@ -490,7 +490,9 @@ impl Hints {
 
     /// The threading model to request (`domain_attr.threading`). The
     /// provider may grant a stronger one: read
-    /// [`Info::threading`](crate::info::Info::threading).
+    /// [`Info::threading`](crate::info::Info::threading). A
+    /// [`Threading::Other`] value is passed through verbatim (1.22.0
+    /// rxm answers an unknown value with `-FI_ENODATA`).
     pub fn threading(self, threading: Threading) -> Hints {
         // SAFETY: `domain_attr` is the non-NULL allocinfo sub-struct;
         // the threading field is a #[repr(u32)] enum, written as its raw
