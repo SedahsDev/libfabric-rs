@@ -61,6 +61,14 @@
 //! equivalents of ucx-rs's `MtWorker`), each one will state in its SAFETY
 //! docs which promise it keeps and why.
 //!
+//! The first such type is [`ProgressHandle`] ([`progress`], #11): a
+//! `Send` handle that can only call `fi_cntr_read`, handed out by
+//! [`Domain::progress_handle`] only when the domain's GRANTED threading
+//! is `FI_THREAD_SAFE` (checked at runtime, [`Domain::threading`]). It is
+//! how a background thread drives progress for a passive target under
+//! `FI_PROGRESS_MANUAL`. The hints that request the grant are
+//! [`Hints`] ([`hints`]); the granted values are read back on [`Info`].
+//!
 //! The pins are executable documentation. These doctests fail to compile
 //! for exactly one reason: the pin holds.
 //!
@@ -78,6 +86,45 @@
 //! use libfabric_rs::domain::Domain;
 //! fn assert_sync<T: Sync>() {}
 //! assert_sync::<Domain<'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // Domain is pinned !Send too: even a domain whose granted threading
+//! // is FI_THREAD_SAFE does not move through safe code; the one Send
+//! // type is the read-only ProgressHandle (src/progress.rs).
+//! use libfabric_rs::domain::Domain;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<Domain<'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // Cntr is pinned !Sync: a ProgressHandle borrowing it is the only
+//! // way a counter is read from another thread.
+//! use libfabric_rs::cntr::Cntr;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<Cntr<'static>>();
+//! ```
+//!
+//! ```compile_fail
+//! // Hints own an fi_allocinfo'd fi_info: pinned !Send like a handle.
+//! use libfabric_rs::Hints;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<Hints>();
+//! ```
+//!
+//! ```compile_fail
+//! // ProgressHandle is Send (justified by the runtime-checked
+//! // FI_THREAD_SAFE grant) but NOT Sync.
+//! use libfabric_rs::ProgressHandle;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<ProgressHandle<'static>>();
+//! ```
+//!
+//! ```
+//! // ...and it IS Send: the positive half of the pin.
+//! use libfabric_rs::ProgressHandle;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<ProgressHandle<'static>>();
 //! ```
 //!
 //! ```compile_fail
@@ -258,8 +305,10 @@ pub mod ep;
 pub mod eq;
 pub mod error;
 pub mod fabric;
+pub mod hints;
 pub mod info;
 pub mod mr;
+pub mod progress;
 pub mod rma;
 pub mod sep;
 pub mod srx;
@@ -272,7 +321,7 @@ mod testing;
 
 pub use atomic::{AtomicElem, AtomicOp, CompareAtomicOp, FetchAtomicOp};
 pub use av::{Av, AvAttr, AvType, FiAddr, FI_ADDR_NOTAVAIL, FI_ADDR_UNSPEC};
-pub use cntr::{Cntr, CntrAttr, CntrEvents, CntrWait};
+pub use cntr::{Cntr, CntrAttr, CntrBind, CntrEvents, CntrWait};
 pub use coll::{
     AvSet, AvSetAttr, CollAttr, CollDataOp, CollEp, CollQuery, Mc, QueryDatatype, QueryOp, ReduceOp,
 };
@@ -282,7 +331,9 @@ pub use ep::Ep;
 pub use eq::{Eq, EqAttr, EqEntry, EqErrEntry, EqEvent, EqWait};
 pub use error::Error;
 pub use fabric::Fabric;
+pub use hints::{Hints, MsgOrder, OpFlags, Progress, Threading};
 pub use info::{FabricInfo, Info, MrMode};
 pub use mr::{Mr, MrAccess, MrAttr, MrEp};
+pub use progress::ProgressHandle;
 pub use sep::{rx_addr, ScalableEp, SepRx, SepTx};
 pub use srx::Srx;

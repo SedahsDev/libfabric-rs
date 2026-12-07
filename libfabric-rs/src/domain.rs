@@ -4,6 +4,7 @@
 
 use crate::error::{check, Error};
 use crate::fabric::Fabric;
+use crate::hints::{Progress, Threading};
 use crate::info::{Info, MrMode};
 use std::marker::PhantomData;
 
@@ -24,7 +25,11 @@ use std::marker::PhantomData;
 /// internals concurrent — it is not a promise this wrapper makes about
 /// your protocol, so safe code must not move or share a `Domain` across
 /// threads. A per-model wrapper (the `MtWorker` pattern from ucx-rs) is
-/// future work and will state its own audited promise.
+/// future work and will state its own audited promise. The one thing
+/// that may cross threads is a [`ProgressHandle`](crate::progress::ProgressHandle)
+/// ([`Domain::progress_handle`]): read-only counter progress, handed out
+/// only when the recorded grant ([`Domain::threading`]) is
+/// `FI_THREAD_SAFE`.
 pub struct Domain<'f> {
     fid: *mut fi_sys::bindings::fid_domain,
     /// The mr_mode of the `fi_info` this domain was opened from, read
@@ -32,6 +37,12 @@ pub struct Domain<'f> {
     /// domain's memory-registration REQUIREMENT set — what
     /// [`Domain::mr_mode`] reports and what the MR surface branches on.
     mr_mode: MrMode,
+    /// The GRANTED threading model of the `fi_info` this domain was
+    /// opened from (read at construction like `mr_mode`): the input of
+    /// the [`Domain::progress_handle`] decision.
+    threading: Threading,
+    /// The GRANTED data progress model of that `fi_info`.
+    data_progress: Progress,
     fabric: PhantomData<&'f Fabric>,
 }
 
@@ -64,9 +75,17 @@ impl Domain<'_> {
         // same info record fi_domain consumed (its domain_attr is
         // filled by fi_getinfo), before the caller's Info borrow ends.
         let mr_mode = info.mr_mode();
+        // The threading/progress grant, from the same record: fi_domain
+        // opens the domain under exactly the domain_attr it is given
+        // (fi_domain(3)), and an fi_getinfo record carries the
+        // provider's grant, not the application's hint.
+        let threading = info.threading();
+        let data_progress = info.data_progress();
         Ok(Domain {
             fid,
             mr_mode,
+            threading,
+            data_progress,
             fabric: PhantomData,
         })
     }
@@ -87,8 +106,56 @@ impl Domain<'_> {
         self.mr_mode
     }
 
+    /// The threading model this domain was opened under: the GRANTED
+    /// `domain_attr.threading` of the `fi_info` record passed to
+    /// [`Domain::new`] ([`Info::threading`]), recorded at
+    /// construction. [`Domain::progress_handle`] hands out a `Send`
+    /// handle only when this is [`Threading::Safe`].
+    pub fn threading(&self) -> Threading {
+        self.threading
+    }
+
+    /// The data progress model this domain was opened under (the
+    /// GRANTED `domain_attr.data_progress` of its `fi_info` record,
+    /// [`Info::data_progress`]). Under [`Progress::Manual`] a target
+    /// that makes no libfabric calls makes no progress: one-sided
+    /// operations aimed at it (and their delivery-complete
+    /// acknowledgements) wait until it calls in again, which is what a
+    /// [`ProgressHandle`](crate::progress::ProgressHandle) thread
+    /// fixes.
+    pub fn data_progress(&self) -> Progress {
+        self.data_progress
+    }
+
     pub(crate) fn as_ptr(&self) -> *mut fi_sys::bindings::fid_domain {
         self.fid
+    }
+
+    /// `Ok` when a resource opened on `resource_domain` may be bound to
+    /// an object of THIS domain, `-FI_EINVAL` otherwise.
+    ///
+    /// Every bind in this crate (endpoint AV/CQ/counter/srx binds in
+    /// `ep.rs`, the SEP AV and context CQ binds in `sep.rs`) calls this
+    /// BEFORE `fi_ep_bind`. libfabric 1.22 does not check it
+    /// (`ofi_ep_bind_cntr` and friends accept a resource of any domain
+    /// on the same fabric; `probes/progress_probes.md` S3), and the
+    /// `'d` lifetimes only tie a resource to the FABRIC's lifetime, not
+    /// to a domain identity. A cross-domain bind would mix two
+    /// threading grants on one object graph: a counter of an
+    /// `FI_THREAD_SAFE` domain whose `fi_cntr_read` progresses an
+    /// endpoint of an `FI_THREAD_DOMAIN` domain (whose endpoint and CQ
+    /// locks are no-ops in util), which is what the `Send`
+    /// [`ProgressHandle`](crate::progress::ProgressHandle) relies on not
+    /// happening.
+    pub(crate) fn check_same_domain(
+        &self,
+        resource_domain: *const fi_sys::bindings::fid_domain,
+    ) -> Result<(), Error> {
+        if std::ptr::eq(resource_domain, self.as_ptr()) {
+            Ok(())
+        } else {
+            Err(Error(-(fi_sys::bindings::FI_EINVAL as i32)))
+        }
     }
 }
 
