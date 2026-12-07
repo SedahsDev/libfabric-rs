@@ -127,6 +127,11 @@ impl Default for AvAttr {
 /// code may move or share an `Av` across threads.
 pub struct Av<'d> {
     fid: *mut fi_sys::bindings::fid_av,
+    /// The `fid_domain` this AV was opened on (identity only,
+    /// never dereferenced): every endpoint bind in this crate refuses a
+    /// AV from another domain (`-FI_EINVAL`, see
+    /// [`Domain::progress_handle`](crate::domain::Domain::progress_handle)).
+    domain: *const fi_sys::bindings::fid_domain,
     _domain: PhantomData<&'d Domain<'d>>,
 }
 
@@ -151,6 +156,7 @@ impl<'d> Av<'d> {
         assert!(!fid.is_null(), "fi_av_open returned 0 but a NULL AV");
         Ok(Av {
             fid,
+            domain: domain.as_ptr(),
             _domain: PhantomData,
         })
     }
@@ -280,6 +286,11 @@ impl<'d> Av<'d> {
 
     pub(crate) fn as_fid(&self) -> *mut fi_sys::bindings::fid {
         self.fid as *mut _
+    }
+
+    /// The domain this AV was opened on (identity comparison only).
+    pub(crate) fn domain_ptr(&self) -> *const fi_sys::bindings::fid_domain {
+        self.domain
     }
 }
 

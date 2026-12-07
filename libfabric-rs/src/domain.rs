@@ -130,6 +130,33 @@ impl Domain<'_> {
     pub(crate) fn as_ptr(&self) -> *mut fi_sys::bindings::fid_domain {
         self.fid
     }
+
+    /// `Ok` when a resource opened on `resource_domain` may be bound to
+    /// an object of THIS domain, `-FI_EINVAL` otherwise.
+    ///
+    /// Every bind in this crate (endpoint AV/CQ/counter/srx binds in
+    /// `ep.rs`, the SEP AV and context CQ binds in `sep.rs`) calls this
+    /// BEFORE `fi_ep_bind`. libfabric 1.22 does not check it
+    /// (`ofi_ep_bind_cntr` and friends accept a resource of any domain
+    /// on the same fabric; `probes/progress_probes.md` S3), and the
+    /// `'d` lifetimes only tie a resource to the FABRIC's lifetime, not
+    /// to a domain identity. A cross-domain bind would mix two
+    /// threading grants on one object graph: a counter of an
+    /// `FI_THREAD_SAFE` domain whose `fi_cntr_read` progresses an
+    /// endpoint of an `FI_THREAD_DOMAIN` domain (whose endpoint and CQ
+    /// locks are no-ops in util), which is what the `Send`
+    /// [`ProgressHandle`](crate::progress::ProgressHandle) relies on not
+    /// happening.
+    pub(crate) fn check_same_domain(
+        &self,
+        resource_domain: *const fi_sys::bindings::fid_domain,
+    ) -> Result<(), Error> {
+        if std::ptr::eq(resource_domain, self.as_ptr()) {
+            Ok(())
+        } else {
+            Err(Error(-(fi_sys::bindings::FI_EINVAL as i32)))
+        }
+    }
 }
 
 impl Drop for Domain<'_> {

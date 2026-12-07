@@ -76,6 +76,10 @@ use std::marker::PhantomData;
 /// own audited promise.
 pub struct ScalableEp<'d, 'av> {
     fid: *mut fi_sys::bindings::fid_ep,
+    /// The domain the SEP was opened on (identity only): its context
+    /// CQ binds refuse a CQ from another domain, like every endpoint
+    /// bind ([`Domain::progress_handle`](crate::domain::Domain::progress_handle)).
+    domain: *const fi_sys::bindings::fid_domain,
     _domain: PhantomData<&'d Domain<'d>>,
     _av: PhantomData<&'av Av<'d>>,
 }
@@ -105,6 +109,9 @@ impl<'d> Domain<'d> {
         tx_ctx_count: usize,
         rx_ctx_count: usize,
     ) -> Result<ScalableEp<'d, 'av>, Error> {
+        // An AV of another domain is refused before anything is opened
+        // (Domain::check_same_domain).
+        self.check_same_domain(av.domain_ptr())?;
         // SAFETY: `info.as_ptr()` points into a live fi_info owned by
         // the caller's FabricInfo list; fi_dupinfo copies it (all
         // sub-structs, per fi_getinfo(3)) and returns an owned info
@@ -166,6 +173,7 @@ impl<'d> Domain<'d> {
 
         Ok(ScalableEp {
             fid,
+            domain: self.as_ptr(),
             _domain: PhantomData,
             _av: PhantomData,
         })
@@ -186,6 +194,7 @@ impl<'d, 'av> ScalableEp<'d, 'av> {
         index: u32,
         cq: &'cq Cq<'_>,
     ) -> Result<SepTx<'_, 'cq, 'd, 'av>, Error> {
+        self.check_cq_domain(cq)?;
         let mut fid: *mut fi_sys::bindings::fid_ep = std::ptr::null_mut();
         // SAFETY: `self.fid` is the live owned SEP handle; `index` is
         // the caller-chosen context index (bounds stated in the doc
@@ -252,6 +261,7 @@ impl<'d, 'av> ScalableEp<'d, 'av> {
         index: u32,
         cq: &'cq Cq<'_>,
     ) -> Result<SepRx<'_, 'cq, 'd, 'av>, Error> {
+        self.check_cq_domain(cq)?;
         let mut fid: *mut fi_sys::bindings::fid_ep = std::ptr::null_mut();
         // SAFETY: as tx_context, on the receive-side dispatch.
         let rc = unsafe {
@@ -294,6 +304,16 @@ impl<'d, 'av> ScalableEp<'d, 'av> {
             _sep: PhantomData,
             _cq: PhantomData,
         })
+    }
+
+    /// `-FI_EINVAL` for a CQ opened on another domain, checked before
+    /// the context is even retrieved (`Domain::check_same_domain`).
+    fn check_cq_domain(&self, cq: &Cq<'_>) -> Result<(), Error> {
+        if std::ptr::eq(cq.domain_ptr(), self.domain) {
+            Ok(())
+        } else {
+            Err(Error(-(fi_sys::bindings::FI_EINVAL as i32)))
+        }
     }
 
     /// Enable the scalable endpoint (`fi_enable` on the SEP) — the

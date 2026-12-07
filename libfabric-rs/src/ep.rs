@@ -178,6 +178,15 @@ impl<'d> Domain<'d> {
     ///
     /// The two counters may be the same `Cntr` (one counter, two
     /// binds), as fi_ep_bind(3) allows.
+    ///
+    /// Every resource must come from THIS domain: an AV, CQ, counter
+    /// (or, on [`Domain::endpoint_cntr_srx`], srx) opened on another
+    /// domain of the same fabric is refused with `-FI_EINVAL` before
+    /// any `fi_ep_bind` (libfabric 1.22 itself accepts it on `tcp` and
+    /// `shm`). This is what keeps [`Domain::progress_handle`]'s
+    /// `FI_THREAD_SAFE` check meaningful: the endpoints a counter's
+    /// `fi_cntr_read` progresses are all endpoints of the counter's own
+    /// domain. All endpoint constructors share this check.
     #[allow(clippy::too_many_arguments)]
     pub fn endpoint_cntr_with<'av, 'tx, 'rx, 'c>(
         &'d self,
@@ -427,6 +436,24 @@ impl<'d> Domain<'d> {
         fid: *mut fi_sys::bindings::fid_ep,
         binds: &[BindStep],
     ) -> Result<(), Error> {
+        // Refuse a resource from another domain BEFORE any fi_ep_bind
+        // (libfabric 1.22 would accept it: see
+        // Domain::check_same_domain). The endpoint was created on
+        // `self`, so `self` is the endpoint's domain.
+        if let Some(e) = binds
+            .iter()
+            .filter_map(|step| step.domain)
+            .find_map(|d| self.check_same_domain(d).err())
+        {
+            // SAFETY: `fid` is the live, owned endpoint handle created
+            // by ep_create and not yet bound to anything; closing it is
+            // the no-leak path, and the error return drops the only
+            // reference to it.
+            unsafe {
+                fi_sys::bindings::fi_shim_close(fid as *mut fi_sys::bindings::fid);
+            }
+            return Err(e);
+        }
         // SAFETY: `fid` is the live endpoint handle just created; the
         // bound fids are live (borrowed for the endpoint's whole
         // lifetime in the callers' signatures); flags are the
@@ -477,6 +504,11 @@ impl<'d> Domain<'d> {
 struct BindStep {
     fid: *mut fi_sys::bindings::fid,
     flags: u64,
+    /// The domain a domain-scoped resource (AV, CQ, counter, srx) was
+    /// opened on; `None` for the fabric-scoped EQ. `ep_bring_up`
+    /// refuses a step whose domain is not the endpoint's
+    /// ([`Domain::check_same_domain`]) before any `fi_ep_bind`.
+    domain: Option<*const fi_sys::bindings::fid_domain>,
 }
 
 impl BindStep {
@@ -485,6 +517,7 @@ impl BindStep {
         BindStep {
             fid: res.as_fid(),
             flags: 0,
+            domain: Some(res.domain_ptr()),
         }
     }
 
@@ -493,6 +526,7 @@ impl BindStep {
         BindStep {
             fid: cq.as_fid(),
             flags: fi_sys::bindings::FI_TRANSMIT as u64,
+            domain: Some(cq.domain_ptr()),
         }
     }
 
@@ -501,6 +535,7 @@ impl BindStep {
         BindStep {
             fid: cq.as_fid(),
             flags: fi_sys::bindings::FI_RECV as u64,
+            domain: Some(cq.domain_ptr()),
         }
     }
 
@@ -509,6 +544,7 @@ impl BindStep {
         BindStep {
             fid: cntr.as_fid(),
             flags: bind.bits(),
+            domain: Some(cntr.domain_ptr()),
         }
     }
 
@@ -528,6 +564,7 @@ impl BindStep {
         BindStep {
             fid: res.as_fid(),
             flags: 0,
+            domain: Some(res.domain_ptr()),
         }
     }
 
@@ -535,9 +572,13 @@ impl BindStep {
     /// bind flags; this is the bind the collective-join contract
     /// requires, fi_collective(3)).
     fn eq(res: &Eq<'_>) -> BindStep {
+        // Fabric-scoped (fi_eq_open takes the fabric), so there is no
+        // domain to compare; util EQs lock with a real mutex
+        // unconditionally (prov/util/src/util_eq.c).
         BindStep {
             fid: res.as_fid(),
             flags: 0,
+            domain: None,
         }
     }
 }
