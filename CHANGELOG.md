@@ -1,5 +1,73 @@
 # Changelog
 
+## v0.1.0-dev — #11: hints builder, granted attributes, progress handle, counter bind flags
+
+### Added
+
+- **`Hints`** (`src/hints.rs`): an owned `fi_allocinfo` hint, freed with
+  `fi_freeinfo` on drop, pinned `!Send + !Sync`. Builder methods:
+  `caps`, `mr_mode`, `ep_type`, `provider` (`fabric_attr.prov_name`,
+  copied with libc `strdup` because `fi_freeinfo` frees it with
+  `free()`), `threading`, `data_progress`, `control_progress`,
+  `tx_op_flags` and `msg_order` (tx and rx). `Hints::new()` is the zeroed
+  allocinfo struct, the same hint `get_with_caps` always built.
+  `FabricInfo::get_with_hints(&Hints)`.
+- **Typed attribute values:** `Threading` and `Progress` enums with an
+  `Other(u32)` arm (enum fields are read and written as raw `u32`, never
+  as bindgen Rust enums, so an unexpected value is not undefined
+  behaviour), and the `u64` newtypes `OpFlags` (`COMPLETION`,
+  `INJECT_COMPLETE`, `TRANSMIT_COMPLETE`, `DELIVERY_COMPLETE`) and
+  `MsgOrder` (generic, `RMA_*`, `ATOMIC_*`, `DATA`, `STRICT`).
+- **Granted-attribute accessors on `Info`:** `threading`,
+  `data_progress`, `control_progress`, `tx_op_flags`, `tx_msg_order`,
+  `rx_msg_order`, `tx_comp_order`, `inject_size`.
+- **`Domain::threading` / `Domain::data_progress`:** the grant of the
+  `fi_info` the domain was opened from, recorded at `Domain::new` like
+  `mr_mode`.
+- **`Domain::progress_handle(&cntr) -> Option<ProgressHandle>`**
+  (`src/progress.rs`): the crate's one `Send` handle. It returns `Some`
+  only when the domain's GRANTED threading is `FI_THREAD_SAFE` and the
+  counter was opened on that domain. `ProgressHandle::progress` calls
+  `fi_cntr_read` and nothing else. The handle borrows the counter, is
+  `Send` and not `Sync`. There is no CQ variant, because a second CQ
+  reader would consume the owner's completions. The docs cover the
+  `'static` issue with `std::thread::spawn` (use `std::thread::scope`
+  or leak the stack); compile_fail doctests pin the borrow.
+- **`CntrBind` + `Domain::endpoint_cntr_with`:** counter bind flags
+  (`SEND`, `RECV`, `WRITE`, `READ`; `REMOTE_WRITE`/`REMOTE_READ` need
+  `FI_RMA_EVENT`). `endpoint_cntr` is unchanged (`FI_SEND`/`FI_RECV`) and
+  now documents that its TX counter never counts RMA/AMO completions.
+- **Tests:** `tests/progress_handle.rs` (two processes, `tcp;ofi_rxm`,
+  DC hint, MANUAL): a passive target whose progress thread calls
+  `ProgressHandle::progress` every 100 µs gets a DC write landed and
+  completed inside its 2 s no-libfabric-call window; without the thread
+  the write does not land and its completion arrives only after the
+  window (checked against a marker the target writes before its first
+  call); a TX counter bound `WRITE|READ` reads exactly 2N after N
+  writes + N reads. Unit tests: every hint knob round-tripped on rxm, the
+  default MANUAL/SAFE grant, provider selection, `-FI_ENODATA` for
+  impossible hints, the `progress_handle` decision on every threading
+  value, the foreign-domain refusal.
+- **`probes/progress_pp.c`, `probes/progress_info_probe.c`,
+  `probes/progress_probes.md`:** the C probes and the findings the docs
+  cite (Q1a … S7).
+
+### Changed
+
+- `FabricInfo::get_with_caps` and `get_negotiated` are thin wrappers over
+  `get_with_hints`. Their output is unchanged: a before/after dump of
+  five queries (84/50/84/49/50 records) under no `FI_PROVIDER`,
+  `tcp;ofi_rxm` and `sockets` is identical.
+- `Info`'s private domain-attribute reads go through a raw pointer
+  instead of a `&fi_domain_attr` (the struct holds bindgen enums).
+
+### Not done
+
+- The per-op `*msg` forms (`writemsg`/`readmsg`/`atomicmsg`) are not
+  included: each needs a new `fi_shim_*` extern and a regeneration of the
+  committed bindings. The delivery-complete hint already applies to
+  plain `write`.
+
 ## v0.1.0-dev — LTO A/B runbook: CC-aware, isolated control arm, measured on Beast
 
 - **`probes/lto_ab.sh` honors `CC`.** The first word of `CC` is used,

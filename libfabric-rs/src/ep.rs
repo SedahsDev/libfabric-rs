@@ -4,7 +4,7 @@
 //! messaging operations (`fi_tsend`/`fi_trecv`/`fi_tinject`).
 
 use crate::av::{Av, FiAddr};
-use crate::cntr::Cntr;
+use crate::cntr::{Cntr, CntrBind};
 use crate::coll::CollEp;
 use crate::cq::Cq;
 use crate::domain::Domain;
@@ -116,9 +116,18 @@ impl<'d> Domain<'d> {
 
     /// Like [`Domain::endpoint`], additionally binding `tx_cntr`
     /// with `FI_SEND` and `rx_cntr` with `FI_RECV` before
-    /// `fi_enable`: every successful transmit on this endpoint
-    /// increments `tx_cntr`, every successful receive `rx_cntr`
-    /// (fi_endpoint(3), the counter bind flags).
+    /// `fi_enable`: every successful send (tagged message) on this
+    /// endpoint increments `tx_cntr`, every successful receive
+    /// `rx_cntr` (fi_endpoint(3), the counter bind flags).
+    ///
+    /// **The TX counter is bound `FI_SEND` only, so it never counts RMA
+    /// or atomic completions** (`write`/`read`/`atomic`/... complete as
+    /// `FI_WRITE`/`FI_READ` events; measured on 1.22.0 `tcp;ofi_rxm`,
+    /// `probes/progress_probes.md` S7: the counter stays 0). To count those, use
+    /// [`Domain::endpoint_cntr_with`] with e.g.
+    /// `CntrBind::SEND | CntrBind::WRITE | CntrBind::READ`. This
+    /// function is exactly `endpoint_cntr_with(.., tx_cntr,
+    /// CntrBind::SEND, rx_cntr, CntrBind::RECV)`.
     ///
     /// The same counter may be bound to several endpoints (the
     /// credit/responder pattern); each endpoint may bind only one
@@ -138,17 +147,60 @@ impl<'d> Domain<'d> {
         tx_cntr: &'c Cntr<'d>,
         rx_cntr: &'c Cntr<'d>,
     ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'd, 'd>, Error> {
+        self.endpoint_cntr_with(
+            info,
+            av,
+            tx,
+            rx,
+            tx_cntr,
+            CntrBind::SEND,
+            rx_cntr,
+            CntrBind::RECV,
+        )
+    }
+
+    /// Like [`Domain::endpoint_cntr`], with the counter bind flags
+    /// chosen by the caller: `tx_cntr` is bound with `tx_bind` and
+    /// `rx_cntr` with `rx_bind` (`fi_ep_bind(3)` counter flags,
+    /// [`CntrBind`]), before `fi_enable`.
+    ///
+    /// The flags decide what each counter counts. For a counter that
+    /// moves with every one-sided operation this endpoint initiates,
+    /// bind `CntrBind::WRITE | CntrBind::READ` (plus `SEND` to keep
+    /// counting tagged sends). Measured on 1.22.0 `tcp;ofi_rxm`:
+    /// `SEND | WRITE | READ` counted 100 002 completions for 10⁵
+    /// operations plus two warm-ups, exactly (`probes/progress_probes.md` Q3c, C5);
+    /// `tests/progress_handle.rs` asserts the exact count.
+    /// `REMOTE_WRITE`/`REMOTE_READ` need `FI_RMA_EVENT` in `info`'s caps
+    /// (see [`CntrBind`]). A flag set the provider rejects fails the
+    /// bind; the half-built endpoint is closed and the error returned.
+    ///
+    /// The two counters may be the same `Cntr` (one counter, two
+    /// binds), as fi_ep_bind(3) allows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn endpoint_cntr_with<'av, 'tx, 'rx, 'c>(
+        &'d self,
+        info: &Info<'_>,
+        av: &'av Av<'d>,
+        tx: &'tx Cq<'d>,
+        rx: &'rx Cq<'d>,
+        tx_cntr: &'c Cntr<'d>,
+        tx_bind: CntrBind,
+        rx_cntr: &'c Cntr<'d>,
+        rx_bind: CntrBind,
+    ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'd, 'd>, Error> {
         let fid = self.ep_create(info)?;
         // SAFETY: as endpoint(), plus two live counter handles bound
-        // with the FI_SEND/FI_RECV completion-route bits.
+        // with the caller's fi_ep_bind(3) counter flags (CntrBind can
+        // only carry the named FI_* bind bits).
         self.ep_bring_up(
             fid,
             &[
                 BindStep::av(av),
                 BindStep::cq_tx(tx),
                 BindStep::cq_rx(rx),
-                BindStep::cntr_tx(tx_cntr),
-                BindStep::cntr_rx(rx_cntr),
+                BindStep::cntr(tx_cntr, tx_bind),
+                BindStep::cntr(rx_cntr, rx_bind),
             ],
         )?;
         Ok(Ep {
@@ -451,20 +503,22 @@ impl BindStep {
         }
     }
 
-    /// The TX counter bind: `FI_SEND` counts successful sends.
-    fn cntr_tx(cntr: &Cntr<'_>) -> BindStep {
+    /// A counter bind with explicit fi_ep_bind(3) counter flags.
+    fn cntr(cntr: &Cntr<'_>, bind: CntrBind) -> BindStep {
         BindStep {
             fid: cntr.as_fid(),
-            flags: fi_sys::bindings::FI_SEND as u64,
+            flags: bind.bits(),
         }
+    }
+
+    /// The TX counter bind: `FI_SEND` counts successful sends.
+    fn cntr_tx(cntr: &Cntr<'_>) -> BindStep {
+        BindStep::cntr(cntr, CntrBind::SEND)
     }
 
     /// The RX counter bind: `FI_RECV` counts successful receives.
     fn cntr_rx(cntr: &Cntr<'_>) -> BindStep {
-        BindStep {
-            fid: cntr.as_fid(),
-            flags: fi_sys::bindings::FI_RECV as u64,
-        }
+        BindStep::cntr(cntr, CntrBind::RECV)
     }
 
     /// The shared receive context bind: flags 0 (the only bind the

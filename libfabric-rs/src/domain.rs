@@ -4,6 +4,7 @@
 
 use crate::error::{check, Error};
 use crate::fabric::Fabric;
+use crate::hints::{Progress, Threading};
 use crate::info::{Info, MrMode};
 use std::marker::PhantomData;
 
@@ -32,6 +33,12 @@ pub struct Domain<'f> {
     /// domain's memory-registration REQUIREMENT set — what
     /// [`Domain::mr_mode`] reports and what the MR surface branches on.
     mr_mode: MrMode,
+    /// The GRANTED threading model of the `fi_info` this domain was
+    /// opened from (read at construction like `mr_mode`): the input of
+    /// the [`Domain::progress_handle`] decision.
+    threading: Threading,
+    /// The GRANTED data progress model of that `fi_info`.
+    data_progress: Progress,
     fabric: PhantomData<&'f Fabric>,
 }
 
@@ -64,9 +71,17 @@ impl Domain<'_> {
         // same info record fi_domain consumed (its domain_attr is
         // filled by fi_getinfo), before the caller's Info borrow ends.
         let mr_mode = info.mr_mode();
+        // The threading/progress grant, from the same record: fi_domain
+        // opens the domain under exactly the domain_attr it is given
+        // (fi_domain(3)), and an fi_getinfo record carries the
+        // provider's grant, not the application's hint.
+        let threading = info.threading();
+        let data_progress = info.data_progress();
         Ok(Domain {
             fid,
             mr_mode,
+            threading,
+            data_progress,
             fabric: PhantomData,
         })
     }
@@ -85,6 +100,27 @@ impl Domain<'_> {
     /// and must be bound to an endpoint prior to being enabled".
     pub fn mr_mode(&self) -> MrMode {
         self.mr_mode
+    }
+
+    /// The threading model this domain was opened under: the GRANTED
+    /// `domain_attr.threading` of the `fi_info` record passed to
+    /// [`Domain::new`] ([`Info::threading`]), recorded at
+    /// construction. [`Domain::progress_handle`] hands out a `Send`
+    /// handle only when this is [`Threading::Safe`].
+    pub fn threading(&self) -> Threading {
+        self.threading
+    }
+
+    /// The data progress model this domain was opened under (the
+    /// GRANTED `domain_attr.data_progress` of its `fi_info` record,
+    /// [`Info::data_progress`]). Under [`Progress::Manual`] a target
+    /// that makes no libfabric calls makes no progress: one-sided
+    /// operations aimed at it (and their delivery-complete
+    /// acknowledgements) wait until it calls in again, which is what a
+    /// [`ProgressHandle`](crate::progress::ProgressHandle) thread
+    /// fixes.
+    pub fn data_progress(&self) -> Progress {
+        self.data_progress
     }
 
     pub(crate) fn as_ptr(&self) -> *mut fi_sys::bindings::fid_domain {
