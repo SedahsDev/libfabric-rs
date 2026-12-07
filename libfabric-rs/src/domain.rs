@@ -136,26 +136,41 @@ impl Domain<'_> {
     ///
     /// Every bind in this crate (endpoint AV/CQ/counter/srx binds in
     /// `ep.rs`, the SEP AV and context CQ binds in `sep.rs`) calls this
-    /// BEFORE `fi_ep_bind`. libfabric 1.22 does not check it
+    /// BEFORE `fi_ep_bind`, and `Mr::bind_ep` runs the same comparison
+    /// ([`ensure_same_domain`]) BEFORE `fi_mr_bind`. libfabric 1.22 does
+    /// not check it for `fi_ep_bind`
     /// (`ofi_ep_bind_cntr` and friends accept a resource of any domain
     /// on the same fabric; `probes/progress_probes.md` S3), and the
     /// `'d` lifetimes only tie a resource to the FABRIC's lifetime, not
     /// to a domain identity. A cross-domain bind would mix two
     /// threading grants on one object graph: a counter of an
     /// `FI_THREAD_SAFE` domain whose `fi_cntr_read` progresses an
-    /// endpoint of an `FI_THREAD_DOMAIN` domain (whose endpoint and CQ
-    /// locks are no-ops in util), which is what the `Send`
+    /// endpoint of an `FI_THREAD_DOMAIN` domain, whose endpoint and CQ
+    /// locks are no-ops in util (shm and rxm counter reads walk the
+    /// bound endpoints via `ofi_cntr_progress`). That is what the `Send`
     /// [`ProgressHandle`](crate::progress::ProgressHandle) relies on not
     /// happening.
     pub(crate) fn check_same_domain(
         &self,
         resource_domain: *const fi_sys::bindings::fid_domain,
     ) -> Result<(), Error> {
-        if std::ptr::eq(resource_domain, self.as_ptr()) {
-            Ok(())
-        } else {
-            Err(Error(-(fi_sys::bindings::FI_EINVAL as i32)))
-        }
+        ensure_same_domain(resource_domain, self.as_ptr())
+    }
+}
+
+/// `Ok` when two recorded domain identities are the same domain,
+/// `-FI_EINVAL` otherwise: the comparison behind
+/// [`Domain::check_same_domain`], usable where only the recorded
+/// pointers are at hand (`Mr::bind_ep` holds an `Mr` and an `Ep`, no
+/// `Domain`). Identity comparison only, nothing is dereferenced.
+pub(crate) fn ensure_same_domain(
+    a: *const fi_sys::bindings::fid_domain,
+    b: *const fi_sys::bindings::fid_domain,
+) -> Result<(), Error> {
+    if std::ptr::eq(a, b) {
+        Ok(())
+    } else {
+        Err(Error(-(fi_sys::bindings::FI_EINVAL as i32)))
     }
 }
 
