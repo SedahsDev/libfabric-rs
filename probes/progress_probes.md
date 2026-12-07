@@ -79,13 +79,27 @@ main thread posts and drains its CQs while a second thread calls
 the AMO totals exact. Cell C5 bound the TX counter
 `FI_SEND|FI_WRITE|FI_READ`: it read 100 002 per run (10⁵ + 2 warm-ups).
 
-## S3: rxm always grants FI_THREAD_SAFE
+## S3: rxm always grants FI_THREAD_SAFE; plain tcp does not
 
 Threading hints UNSPEC, SAFE, DOMAIN and COMPLETION all return SAFE on
-`tcp;ofi_rxm`. (shm, sockets and rxd honor DOMAIN and COMPLETION.) No
-provider reachable through rxm here grants less than SAFE, which is why
-`progress_handle`'s `None` branch is unit-tested on the decision
-function.
+`tcp;ofi_rxm`. shm, sockets and rxd honor DOMAIN and COMPLETION, and so
+does plain `tcp`: an RDM hint with `FI_THREAD_DOMAIN` is granted
+`FI_THREAD_DOMAIN` (found by the PR #12 gate review's probe, confirmed by
+`foreign_domain_binds_are_refused_on_tcp`). So the `None` branch of
+`progress_handle` is tested twice: on the decision function with every
+mocked grant, and live on a plain-tcp DOMAIN domain.
+
+**Cross-domain binds.** The same review probe opened a SAFE domain and a
+DOMAIN domain on ONE fabric and bound the SAFE domain's counter to an
+endpoint of the DOMAIN domain in raw C. On `tcp` and `shm`, `fi_ep_bind`
+returned 0 and `fi_enable` returned 0. On `sockets`, `fi_ep_bind`
+returned `-FI_EINVAL`. 1.22 util does not compare domains
+(`ofi_ep_bind_cntr`). Such a bind would let `fi_cntr_read` on the SAFE
+counter (`ofi_cntr_progress` walks every bound endpoint) progress an
+endpoint whose `ep->lock` is `OFI_LOCK_NOOP` (`util_ep.c`, every model
+but SAFE), racing the owner thread. That is why every bind in this crate
+refuses an AV, CQ, counter or srx of another domain with `-FI_EINVAL`
+before calling `fi_ep_bind` (`Domain::check_same_domain`).
 
 ## S4: `FI_TRANSMIT_COMPLETE` on tcp waited for the target
 

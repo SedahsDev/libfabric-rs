@@ -75,6 +75,11 @@ use std::marker::PhantomData;
 /// states it.
 pub struct Srx<'d> {
     fid: *mut fi_sys::bindings::fid_ep,
+    /// The `fid_domain` this shared receive context was opened on (identity only,
+    /// never dereferenced): every endpoint bind in this crate refuses a
+    /// shared receive context from another domain (`-FI_EINVAL`, see
+    /// [`Domain::progress_handle`](crate::domain::Domain::progress_handle)).
+    domain: *const fi_sys::bindings::fid_domain,
     _domain: PhantomData<&'d Domain<'d>>,
 }
 
@@ -110,6 +115,7 @@ impl<'d> Domain<'d> {
         assert!(!fid.is_null(), "fi_srx_context returned 0 but a NULL srx");
         Ok(Srx {
             fid,
+            domain: self.as_ptr(),
             _domain: PhantomData,
         })
     }
@@ -171,6 +177,11 @@ impl Srx<'_> {
     pub(crate) fn as_fid(&self) -> *mut fi_sys::bindings::fid {
         self.fid as *mut _
     }
+
+    /// The domain this shared receive context was opened on (identity comparison only).
+    pub(crate) fn domain_ptr(&self) -> *const fi_sys::bindings::fid_domain {
+        self.domain
+    }
 }
 
 impl Drop for Srx<'_> {
@@ -222,7 +233,7 @@ mod tests {
         let mut ran_sockets_bind = false;
         for info in list.iter() {
             let prov = info.provider();
-            if info.ep_type() != fi_sys::bindings::fi_ep_type::FI_EP_RDM {
+            if info.ep_type_raw() != fi_sys::bindings::fi_ep_type::FI_EP_RDM as u32 {
                 eprintln!(
                     "srx: skipping {prov:?} record with a non-RDM ep type \
                      (MSG eps need the EQ/CM surface, out of scope)"

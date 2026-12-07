@@ -52,6 +52,26 @@
   `probes/progress_probes.md`:** the C probes and the findings the docs
   cite (Q1a … S7).
 
+### Fixed (PR #12 gate review)
+
+- **Cross-domain binds are refused.** Every bind in the crate checks the
+  resource's domain before calling `fi_ep_bind` and returns `-FI_EINVAL`
+  when it is not the endpoint's domain. That covers the `Domain::endpoint*`
+  constructors (AV, both CQs, counters, srx) and the SEP binds (AV at
+  `scalable_ep`, CQ at `tx_context`/`rx_context`). libfabric 1.22 accepts a
+  counter of another domain on `tcp` and `shm`. A SAFE domain's
+  `ProgressHandle` would then progress an endpoint of an FI_THREAD_DOMAIN
+  domain, whose util locks are no-ops, so the `Send` justification needed
+  this check. `Cq`, `Av` and `Srx` now record their domain like `Cntr`.
+  The `ProgressHandle` SAFETY text carries the full argument. Tested on
+  `tcp`, where a SAFE domain and a DOMAIN domain share one fabric, and on
+  `sockets` for the SEP binds.
+- `Info::ep_type` reads `fi_ep_attr.type` as a raw `u32` and decodes it.
+  It never reads the field as the bindgen enum, so an unknown value is no
+  longer undefined behaviour. The signature is unchanged; an unknown value
+  now panics with a message. The new `Info::ep_type_raw` is the total
+  read.
+
 ### Changed
 
 - `FabricInfo::get_with_caps` and `get_negotiated` are thin wrappers over

@@ -138,26 +138,50 @@ pub struct ProgressHandle<'c> {
 }
 
 // SAFETY: what keeps a `ProgressHandle` sound on another thread is
-// three facts, each enforced by this type, not by caller discipline:
+// four facts, each enforced by this crate, not by caller discipline:
 //
-// 1. The FI_THREAD_SAFE grant is CHECKED AT RUNTIME. The only
+// 1. The counter's domain has a CHECKED FI_THREAD_SAFE grant. The only
 //    constructor, `Domain::progress_handle`, returns `Some` only when
-//    `Domain::threading()` is `Threading::Safe`: the threading the
+//    `Domain::threading()` is `Threading::Safe` (the threading the
 //    provider GRANTED in the `fi_info` record the domain was opened
-//    with (recorded by `Domain::new`), not the application's hint. It
-//    also refuses a counter that was opened on a different domain, so
-//    the checked grant is the one that governs this counter.
-//    fi_domain(3) on FI_THREAD_SAFE: "A thread safe serialization model
-//    allows a multi-threaded application to access any allocated
-//    resources through any interface without restriction." So the
-//    provider serializes this thread's `fi_cntr_read` against every
-//    call the owning thread makes on the domain's objects (posts, CQ
-//    reads, counter ops, closes of other objects).
-// 2. The handle BORROWS the counter (`'c`). The `Cntr`, its `Domain`
-//    and `Fabric` cannot be closed while the handle lives, so the fid
-//    is never dangling. A scoped thread or a leaked counter (module
-//    docs) is the only way to get it onto another thread.
-// 3. The handle only ever calls `fi_cntr_read`: read-only progress. It
+//    with, recorded by `Domain::new`, not the application's hint), and
+//    only for a counter whose recorded domain (`Cntr::domain_ptr`) IS
+//    that domain. fi_domain(3) on FI_THREAD_SAFE: "A thread safe
+//    serialization model allows a multi-threaded application to access
+//    any allocated resources through any interface without
+//    restriction." In 1.22 util terms: a SAFE domain's endpoints get a
+//    real `ep->lock` (prov/util/src/util_ep.c installs OFI_LOCK_NOOP for
+//    every other model), its CQs a real `cq_lock` (util_cq.c: NOOP for
+//    DOMAIN/COMPLETION), its counters a real `ep_list_lock`.
+// 2. What `fi_cntr_read` reaches stays inside that SAFE domain. On a
+//    util counter it calls `ofi_cntr_progress`, which walks the
+//    counter's `ep_list` and progresses EVERY bound endpoint, and each
+//    of those writes into its own bound CQs, counters, AV and srx.
+//    libfabric 1.22 does not check domains at bind time
+//    (`ofi_ep_bind_cntr` accepts a counter of any domain on the
+//    fabric; a SAFE counter bound to an FI_THREAD_DOMAIN endpoint binds
+//    and enables on `tcp` and `shm`, `probes/progress_probes.md` S3),
+//    so THIS CRATE does: every bind it performs (`Domain::endpoint*`
+//    via `ep_bring_up`, the SEP AV and context CQ binds) refuses an AV,
+//    CQ, counter or srx opened on another domain with -FI_EINVAL BEFORE
+//    calling `fi_ep_bind` (`Domain::check_same_domain`), and the crate
+//    has no other bind path (and no unsafe cross-domain bind either).
+//    Therefore the endpoint list `fi_cntr_read` walks contains only
+//    endpoints of the checked SAFE domain, and every object their
+//    progress touches belongs to it (the fabric-scoped EQ excepted:
+//    util EQs always lock a real mutex). It does not matter whether
+//    the bind happens before or after the handle exists: every bind
+//    went through that check.
+// 3. The handle BORROWS the counter (`'c`), and the borrow chain
+//    `Cntr<'d>` -> `Domain<'f>` -> `Fabric` means none of the three can
+//    be closed while the handle lives, so the fid is never dangling.
+//    Endpoints bound to the counter may close while the handle lives
+//    (they borrow the counter too, shared); 1.22 `ofi_endpoint_close`
+//    unlinks the endpoint from the counter's `ep_list` under the same
+//    `ep_list_lock` that `ofi_cntr_progress` holds across its walk, a
+//    real lock on a SAFE domain. A scoped thread or a leaked counter
+//    (module docs) is the only way to put the handle on another thread.
+// 4. The handle only ever calls `fi_cntr_read`: read-only progress. It
 //    consumes no completion (no CQ access), posts nothing and touches
 //    no Rust-side state: `Cntr` and `Domain` keep no mutable Rust state
 //    a second thread could race on. Buffers the provider writes during
@@ -219,6 +243,10 @@ impl<'d> Domain<'d> {
     /// `cntr` should be bound to the endpoint whose progress matters
     /// ([`Domain::endpoint_cntr`] / [`Domain::endpoint_cntr_with`]):
     /// rxm's counter progress runs the endpoints bound to that counter.
+    /// Those constructors refuse a counter (or AV, CQ, srx) of another
+    /// domain with `-FI_EINVAL`, so the endpoints this handle
+    /// progresses are always endpoints of this SAFE domain, whether
+    /// they are bound before or after the handle is taken.
     pub fn progress_handle<'c>(&self, cntr: &'c Cntr<'_>) -> Option<ProgressHandle<'c>> {
         if !handle_allowed(self.threading()) {
             return None;
@@ -259,6 +287,178 @@ mod tests {
         ] {
             assert!(!handle_allowed(t), "{t:?} must not allow a handle");
         }
+    }
+
+    /// Two infos of one provider on ONE fabric: an FI_THREAD_SAFE grant
+    /// and an FI_THREAD_DOMAIN grant (plain `tcp` honors a DOMAIN hint
+    /// on 1.22.0, probes/progress_probes.md S3).
+    fn safe_and_domain_infos(prov: &str) -> (FabricInfo, FabricInfo) {
+        let caps = (fi_sys::bindings::FI_MSG | fi_sys::bindings::FI_TAGGED) as u64;
+        let q = |t: Threading| {
+            FabricInfo::get_with_hints(
+                &Hints::new()
+                    .caps(caps)
+                    .ep_type(fi_sys::bindings::fi_ep_type::FI_EP_RDM)
+                    .provider(prov)
+                    .threading(t),
+            )
+            .unwrap_or_else(|e| panic!("{prov} {t:?} fi_getinfo: {e}"))
+        };
+        (q(Threading::Safe), q(Threading::Domain))
+    }
+
+    /// BLOCKING-1 regression (grok gate on 19d06d5): a counter of a
+    /// SAFE domain must not reach an endpoint of a DOMAIN-threaded
+    /// domain on the same fabric, or `ProgressHandle::progress` would
+    /// progress an endpoint whose locks are no-ops. libfabric 1.22
+    /// accepts that bind on plain `tcp` (probed); every endpoint
+    /// constructor refuses it, and a foreign AV/CQ, with -FI_EINVAL.
+    /// The handle is taken BEFORE the bind attempts (the order the
+    /// reviewer used). The positive controls prove the weak domain can
+    /// build endpoints, so the EINVALs are the crate's check.
+    #[test]
+    fn foreign_domain_binds_are_refused_on_tcp() {
+        use crate::av::{Av, AvAttr};
+        use crate::cntr::CntrBind;
+        use crate::cq::{Cq, CqAttr, CqFormat};
+        let einval = -(fi_sys::bindings::FI_EINVAL as i32);
+        let (safe_list, weak_list) = safe_and_domain_infos("tcp");
+        let safe_info = safe_list
+            .iter()
+            .find(|i| i.provider() == "tcp" && i.threading() == Threading::Safe)
+            .expect("a plain tcp record granting FI_THREAD_SAFE");
+        let weak_info = weak_list
+            .iter()
+            .find(|i| i.provider() == "tcp" && i.threading() == Threading::Domain)
+            .expect("plain tcp grants FI_THREAD_DOMAIN when hinted (1.22.0)");
+        let fabric = Fabric::new(&safe_info).expect("fi_fabric");
+        let safe = Domain::new(&fabric, &safe_info).expect("SAFE fi_domain");
+        let weak = Domain::new(&fabric, &weak_info).expect("DOMAIN fi_domain on the same fabric");
+        assert_eq!(safe.threading(), Threading::Safe);
+        assert_eq!(weak.threading(), Threading::Domain);
+
+        let safe_cntr = safe.cntr_open(&CntrAttr::new()).expect("safe cntr");
+        let weak_cntr = weak.cntr_open(&CntrAttr::new()).expect("weak cntr");
+        // A live DOMAIN grant gets no handle (the None branch, real).
+        assert!(weak.progress_handle(&weak_cntr).is_none());
+        let handle = safe.progress_handle(&safe_cntr).expect("SAFE handle");
+
+        let safe_av = Av::new(&safe, &AvAttr::new()).expect("safe av");
+        let safe_cq = Cq::new(&safe, &CqAttr::new(CqFormat::Tagged)).expect("safe cq");
+        let weak_av = Av::new(&weak, &AvAttr::new()).expect("weak av");
+        let weak_tx = Cq::new(&weak, &CqAttr::new(CqFormat::Tagged)).expect("weak tx cq");
+        let weak_rx = Cq::new(&weak, &CqAttr::new(CqFormat::Tagged)).expect("weak rx cq");
+
+        let code = |r: Result<crate::ep::Ep<'_, '_, '_, '_, '_, '_, '_>, crate::error::Error>| {
+            r.err().map(|e| e.0)
+        };
+        // The reviewer's case: a SAFE counter onto a DOMAIN endpoint.
+        assert_eq!(
+            code(
+                weak.endpoint_cntr(
+                    &weak_info, &weak_av, &weak_tx, &weak_rx, &safe_cntr, &weak_cntr
+                )
+            ),
+            Some(einval),
+            "endpoint_cntr took a foreign TX counter"
+        );
+        assert_eq!(
+            code(weak.endpoint_cntr_with(
+                &weak_info,
+                &weak_av,
+                &weak_tx,
+                &weak_rx,
+                &weak_cntr,
+                CntrBind::SEND | CntrBind::WRITE | CntrBind::READ,
+                &safe_cntr,
+                CntrBind::RECV,
+            )),
+            Some(einval),
+            "endpoint_cntr_with took a foreign RX counter"
+        );
+        // The reverse direction: a weak counter onto a SAFE endpoint.
+        assert_eq!(
+            code(
+                safe.endpoint_cntr(
+                    &safe_info, &safe_av, &safe_cq, &safe_cq, &weak_cntr, &safe_cntr
+                )
+            ),
+            Some(einval),
+            "a SAFE endpoint took a DOMAIN-domain counter"
+        );
+        // Foreign AV and foreign CQs (the progress path writes them).
+        assert_eq!(
+            code(weak.endpoint(&weak_info, &safe_av, &weak_tx, &weak_rx)),
+            Some(einval),
+            "foreign AV accepted"
+        );
+        assert_eq!(
+            code(weak.endpoint(&weak_info, &weak_av, &safe_cq, &weak_rx)),
+            Some(einval),
+            "foreign TX CQ accepted"
+        );
+        assert_eq!(
+            code(weak.endpoint(&weak_info, &weak_av, &weak_tx, &safe_cq)),
+            Some(einval),
+            "foreign RX CQ accepted"
+        );
+
+        // Positive controls: same-domain endpoints build on both.
+        let weak_ep = weak
+            .endpoint_cntr(
+                &weak_info, &weak_av, &weak_tx, &weak_rx, &weak_cntr, &weak_cntr,
+            )
+            .expect("same-domain DOMAIN endpoint");
+        let safe_ep = safe
+            .endpoint_cntr(
+                &safe_info, &safe_av, &safe_cq, &safe_cq, &safe_cntr, &safe_cntr,
+            )
+            .expect("same-domain SAFE endpoint");
+        // The handle taken before the binds still progresses, now with
+        // exactly one (same-domain) endpoint on its counter.
+        assert_eq!(handle.progress(), 0);
+        drop(safe_ep);
+        drop(weak_ep);
+    }
+
+    /// The SEP binds (AV at `scalable_ep`, CQ at `tx_context` /
+    /// `rx_context`) refuse a foreign domain too. Scalable endpoints are
+    /// live only on `sockets` (sep.rs matrix); no sockets record means a
+    /// loud skip.
+    #[test]
+    fn foreign_domain_sep_binds_are_refused_on_sockets() {
+        use crate::av::{Av, AvAttr};
+        use crate::cq::{Cq, CqAttr, CqFormat};
+        let einval = -(fi_sys::bindings::FI_EINVAL as i32);
+        let caps = (fi_sys::bindings::FI_MSG | fi_sys::bindings::FI_TAGGED) as u64;
+        let Ok(list) = FabricInfo::get_with_hints(
+            &Hints::new()
+                .caps(caps)
+                .ep_type(fi_sys::bindings::fi_ep_type::FI_EP_RDM)
+                .provider("sockets"),
+        ) else {
+            eprintln!("foreign_domain_sep_binds: SKIP, no sockets provider here");
+            return;
+        };
+        let info = list.first();
+        let fabric = Fabric::new(&info).expect("fi_fabric");
+        let a = Domain::new(&fabric, &info).expect("domain a");
+        let b = Domain::new(&fabric, &info).expect("domain b");
+        let av_a = Av::new(&a, &AvAttr::new()).expect("av a");
+        let av_b = Av::new(&b, &AvAttr::new()).expect("av b");
+        let cq_a = Cq::new(&a, &CqAttr::new(CqFormat::Tagged)).expect("cq a");
+        let cq_b = Cq::new(&b, &CqAttr::new(CqFormat::Tagged)).expect("cq b");
+        assert_eq!(
+            b.scalable_ep(&info, &av_a, 1, 1).err().map(|e| e.0),
+            Some(einval),
+            "scalable_ep took a foreign AV"
+        );
+        let sep = b.scalable_ep(&info, &av_b, 1, 1).expect("same-domain sep");
+        assert_eq!(sep.tx_context(0, &cq_a).err().map(|e| e.0), Some(einval));
+        assert_eq!(sep.rx_context(0, &cq_a).err().map(|e| e.0), Some(einval));
+        let tx = sep.tx_context(0, &cq_b).expect("same-domain tx ctx");
+        let rx = sep.rx_context(0, &cq_b).expect("same-domain rx ctx");
+        drop((tx, rx));
     }
 
     /// End to end on a real domain: `tcp;ofi_rxm` grants

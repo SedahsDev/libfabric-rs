@@ -446,8 +446,41 @@ impl Info<'_> {
     /// `FI_EP_DGRAM` (out of charter scope). Exposed as the raw
     /// `fi_ep_type` value; compare against
     /// `fi_sys::bindings::fi_ep_type::FI_EP_RDM`.
+    ///
+    /// The field is read as its raw integer ([`Info::ep_type_raw`]) and
+    /// decoded, never read as the bindgen Rust enum, so an unknown
+    /// value is not undefined behaviour.
+    ///
+    /// # Panics
+    ///
+    /// If the record carries an endpoint type outside the 1.22 set
+    /// (`UNSPEC`/`MSG`/`DGRAM`/`RDM`), e.g. from a newer provider. Use
+    /// [`Info::ep_type_raw`] for a total read. (The signature is kept
+    /// for API compatibility; the old body read the enum directly.)
     pub fn ep_type(&self) -> fi_sys::bindings::fi_ep_type {
-        self.ep_attr().type_
+        use fi_sys::bindings::fi_ep_type as t;
+        match self.ep_type_raw() {
+            x if x == t::FI_EP_UNSPEC as u32 => t::FI_EP_UNSPEC,
+            x if x == t::FI_EP_MSG as u32 => t::FI_EP_MSG,
+            x if x == t::FI_EP_DGRAM as u32 => t::FI_EP_DGRAM,
+            x if x == t::FI_EP_RDM as u32 => t::FI_EP_RDM,
+            other => panic!(
+                "fi_info.ep_attr.type = {other} is not a libfabric 1.22 endpoint type; \
+                 use Info::ep_type_raw"
+            ),
+        }
+    }
+
+    /// The raw `fi_info.ep_attr.type` value (total: any `u32`).
+    /// `fi_sys::bindings::fi_ep_type::FI_EP_RDM as u32` and friends name
+    /// the 1.22 values.
+    pub fn ep_type_raw(&self) -> u32 {
+        let p = self.info().ep_attr;
+        assert!(!p.is_null(), "fi_info.ep_attr is NULL");
+        // SAFETY: `p` is the node's live, non-NULL ep_attr; `type_` is
+        // a #[repr(u32)] enum field read as raw u32 through the raw
+        // pointer, so no reference to a possibly-invalid enum exists.
+        unsafe { Info::raw_u32(std::ptr::addr_of!((*p).type_)) }
     }
 
     /// The capability bits this record advertises (`fi_info.caps`) as
@@ -570,14 +603,6 @@ impl Info<'_> {
         let p = self.info().fabric_attr;
         assert!(!p.is_null(), "fi_info.fabric_attr is NULL");
         p
-    }
-
-    fn ep_attr(&self) -> &fi_sys::bindings::fi_ep_attr {
-        // SAFETY: as info(): ep_attr is a sub-struct the list filled
-        // in and owns for as long as the node lives.
-        let p = self.info().ep_attr;
-        assert!(!p.is_null(), "fi_info.ep_attr is NULL");
-        unsafe { &*p }
     }
 
     fn info(&self) -> &fi_sys::bindings::fi_info {
