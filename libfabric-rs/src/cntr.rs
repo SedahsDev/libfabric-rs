@@ -18,9 +18,15 @@
 //! [`Domain::endpoint_cntr`](crate::domain::Domain::endpoint_cntr) binds
 //! one TX counter with `FI_SEND` and one RX counter with `FI_RECV`
 //! before `fi_enable`, exactly the bind-before-enable lifecycle the CQ
-//! path uses. The `FI_READ`/`FI_WRITE`/`FI_REMOTE_*` bind flags (RMA
-//! and remote-initiated operations, `FI_RMA_EVENT` territory) are not
-//! exposed yet: this crate's RMA surface is initiator-only.
+//! path uses. A TX counter bound `FI_SEND` only never counts RMA or
+//! atomic completions (`probes/progress_probes.md` S7);
+//! [`Domain::endpoint_cntr_with`](crate::domain::Domain::endpoint_cntr_with)
+//! takes the bind flags explicitly ([`CntrBind`]: `FI_SEND`, `FI_RECV`,
+//! `FI_WRITE`, `FI_READ`, and the `FI_RMA_EVENT`-gated
+//! `FI_REMOTE_WRITE`/`FI_REMOTE_READ`).
+//!
+//! A counter is also the progress lever of a background thread: see
+//! [`crate::progress`] ([`Domain::progress_handle`](crate::domain::Domain::progress_handle)).
 //!
 //! One counter may be bound to **multiple** endpoints (the credit /
 //! responder-counting pattern fi_cntr(3) names), exercised by the
@@ -96,6 +102,70 @@ impl CntrWait {
     }
 }
 
+/// Which completions a counter bound to an endpoint counts: the
+/// `fi_ep_bind(3)` counter flags, passed to
+/// [`Domain::endpoint_cntr_with`](crate::domain::Domain::endpoint_cntr_with).
+/// A set assembled with `|`.
+///
+/// fi_endpoint(3): `FI_SEND` counts successful send operations (tagged
+/// and untagged messages), `FI_RECV` successful receives, `FI_WRITE`
+/// and `FI_READ` the RMA writes and reads (and atomics, which complete
+/// as writes or reads) INITIATED by the endpoint, and `FI_REMOTE_WRITE`
+/// / `FI_REMOTE_READ` the RMA and atomic operations a PEER performs on
+/// this endpoint's memory. The remote flags need the `FI_RMA_EVENT`
+/// capability in the endpoint's `fi_info` (and, under
+/// `FI_MR_RMA_EVENT`, memory regions created for it); this crate's
+/// memory-region surface does not wrap that path, so expect the bind
+/// to fail on records without `FI_RMA_EVENT`.
+///
+/// Measured on 1.22.0 `tcp;ofi_rxm` (`probes/progress_probes.md` S7): a TX counter
+/// bound with `FI_SEND` alone counts no RMA or atomic completion; with
+/// `FI_SEND | FI_WRITE | FI_READ` it counts every one exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CntrBind(u64);
+
+impl CntrBind {
+    /// `FI_SEND`: successful sends (tagged and untagged).
+    pub const SEND: CntrBind = CntrBind(fi_sys::bindings::FI_SEND as u64);
+    /// `FI_RECV`: successful receives.
+    pub const RECV: CntrBind = CntrBind(fi_sys::bindings::FI_RECV as u64);
+    /// `FI_WRITE`: RMA writes (and writing atomics) this endpoint
+    /// initiates.
+    pub const WRITE: CntrBind = CntrBind(fi_sys::bindings::FI_WRITE as u64);
+    /// `FI_READ`: RMA reads (and fetching atomics) this endpoint
+    /// initiates.
+    pub const READ: CntrBind = CntrBind(fi_sys::bindings::FI_READ as u64);
+    /// `FI_REMOTE_WRITE`: RMA writes peers perform on this endpoint's
+    /// memory. Needs `FI_RMA_EVENT` (type docs).
+    pub const REMOTE_WRITE: CntrBind = CntrBind(fi_sys::bindings::FI_REMOTE_WRITE as u64);
+    /// `FI_REMOTE_READ`: RMA reads peers perform on this endpoint's
+    /// memory. Needs `FI_RMA_EVENT` (type docs).
+    pub const REMOTE_READ: CntrBind = CntrBind(fi_sys::bindings::FI_REMOTE_READ as u64);
+
+    /// The raw `fi_ep_bind` flags.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// True when every flag in `other` is also set here.
+    pub const fn contains(self, other: CntrBind) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl std::ops::BitOr for CntrBind {
+    type Output = CntrBind;
+    fn bitor(self, rhs: CntrBind) -> CntrBind {
+        CntrBind(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for CntrBind {
+    fn bitor_assign(&mut self, rhs: CntrBind) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// Attributes for [`Domain::cntr_open`] (`struct fi_cntr_attr`): event type and
 /// wait object. `flags` is reserved by libfabric (must be 0, fi_cntr(3))
 /// and `wait_set` needs the un-wrapped wait-set surface; neither is
@@ -151,6 +221,8 @@ impl Default for CntrAttr {
 ///
 /// SAFETY: this type KEEPS sole ownership of the `fid_cntr` returned
 /// by `fi_cntr_open` — closed exactly once, in `Drop`, via `fi_close` —
+/// the identity of its domain's `fid_domain` (compared, never
+/// dereferenced, by [`Domain::progress_handle`]),
 /// and a borrow of the [`Domain`] it was opened on, so the close order
 /// (counter before domain) is borrow-checked. The CONTRACT it demands:
 /// no endpoint may still be bound to this counter when it drops —
@@ -159,9 +231,17 @@ impl Default for CntrAttr {
 /// associated returns `-FI_EBUSY`. Pinned `!Send + !Sync` (charter
 /// discipline, `src/threading_assert.rs`): no FI_THREAD_* promise is
 /// made about the counter's update paths, so safe code may not move or
-/// share a `Cntr` across threads.
+/// share a `Cntr` across threads. The one cross-thread use is a
+/// [`ProgressHandle`](crate::progress::ProgressHandle) that borrows the
+/// counter and only calls `fi_cntr_read`, handed out on an
+/// `FI_THREAD_SAFE` domain only.
 pub struct Cntr<'d> {
     fid: *mut fi_sys::bindings::fid_cntr,
+    /// The `fid_domain` this counter was opened on (identity only,
+    /// never dereferenced): [`Domain::progress_handle`] refuses a
+    /// counter from another domain, whose threading grant it has not
+    /// checked.
+    domain: *const fi_sys::bindings::fid_domain,
     _domain: PhantomData<&'d Domain<'d>>,
 }
 
@@ -191,6 +271,7 @@ impl<'d> Domain<'d> {
         assert!(!fid.is_null(), "fi_cntr_open returned 0 but a NULL cntr");
         Ok(Cntr {
             fid,
+            domain: self.as_ptr(),
             _domain: PhantomData,
         })
     }
@@ -269,6 +350,15 @@ impl Cntr<'_> {
 
     pub(crate) fn as_fid(&self) -> *mut fi_sys::bindings::fid {
         self.fid as *mut _
+    }
+
+    pub(crate) fn as_raw(&self) -> *mut fi_sys::bindings::fid_cntr {
+        self.fid
+    }
+
+    /// The domain this counter was opened on (identity comparison only).
+    pub(crate) fn domain_ptr(&self) -> *const fi_sys::bindings::fid_domain {
+        self.domain
     }
 }
 
