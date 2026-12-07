@@ -904,26 +904,49 @@ mod tests {
         }
     }
 
-    /// `provider` restricts the list: a core name also returns the
-    /// layered stacks over it ("tcp" lists "tcp" and "tcp;ofi_rxm"
-    /// records, measured), a layered name returns only that stack.
+    /// `provider` restricts the list, for every provider this host
+    /// enumerates: each record is that provider, or a stack layered on
+    /// it (a core name also returns the layered stacks: "tcp" lists
+    /// "tcp" and "tcp;ofi_rxm" records, measured), and the named one is
+    /// among them. A layered name returns only that stack.
     #[test]
     fn hints_provider_selects_the_provider() {
-        for name in ["tcp;ofi_rxm", "sockets"] {
-            let caps = (fi_sys::bindings::FI_MSG | fi_sys::bindings::FI_TAGGED) as u64;
+        let caps = (fi_sys::bindings::FI_MSG | fi_sys::bindings::FI_TAGGED) as u64;
+        let all: std::collections::BTreeSet<String> = FabricInfo::get_with_caps(caps)
+            .expect("caps fi_getinfo")
+            .iter()
+            .map(|i| i.provider().to_string())
+            .collect();
+        assert!(
+            all.contains("tcp") && all.contains("tcp;ofi_rxm"),
+            "{all:?}"
+        );
+        for name in &all {
             let list = FabricInfo::get_with_hints(&Hints::new().caps(caps).provider(name))
                 .unwrap_or_else(|e| panic!("provider {name}: {e}"));
-            for info in list.iter() {
-                assert_eq!(info.provider(), name);
+            let got: std::collections::BTreeSet<String> =
+                list.iter().map(|i| i.provider().to_string()).collect();
+            assert!(got.contains(name), "hint {name} returned {got:?}");
+            for g in &got {
+                assert!(
+                    g == name || g.starts_with(&format!("{name};")),
+                    "hint {name} returned provider {g}"
+                );
+                if name.contains(';') {
+                    assert_eq!(g, name, "a layered hint returns only that stack");
+                }
             }
         }
-        let list = FabricInfo::get_with_hints(&Hints::new().provider("tcp")).expect("tcp");
-        let names: std::collections::BTreeSet<String> =
-            list.iter().map(|i| i.provider().to_string()).collect();
-        assert!(names.contains("tcp"), "{names:?}");
-        for n in &names {
-            assert!(n == "tcp" || n.starts_with("tcp;"), "{n} under a tcp hint");
-        }
+        let tcp: std::collections::BTreeSet<String> =
+            FabricInfo::get_with_hints(&Hints::new().caps(caps).provider("tcp"))
+                .expect("tcp")
+                .iter()
+                .map(|i| i.provider().to_string())
+                .collect();
+        assert!(
+            tcp.contains("tcp;ofi_rxm"),
+            "core hint lists the layered stack: {tcp:?}"
+        );
     }
 
     /// Hints no provider can meet return the existing no-data error,
