@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.1.0-dev — #14: same-domain check on `Mr::bind_ep`, ProgressHandle SAFETY wording for tcp
+
+### Fixed
+
+- **`Mr::bind_ep` refuses an endpoint of another domain.** A `Mr` and an
+  `Ep` from two domains of one fabric share the `'d` lifetime, so the
+  pair type-checked and went straight to `fi_mr_bind`. `bind_ep` now
+  compares the MR's domain with the endpoint's and returns `-FI_EINVAL`
+  before any libfabric call (the consumed `Mr` drops, closing the unbound
+  region), the same rule every `fi_ep_bind` path already follows. `Mr`
+  and `Ep` now record their domain like `Cntr`/`Cq`/`Av`/`Srx`; the
+  comparison is `domain::ensure_same_domain`, which
+  `Domain::check_same_domain` now delegates to. This bind is not on the
+  `fi_cntr_read` path (in 1.22 util only `ofi_ep_bind_cntr`, reached from
+  `fi_ep_bind`, inserts into a counter's `ep_list`), so the
+  `ProgressHandle` argument did not depend on it; the
+  check makes "every bind refuses a foreign domain" literally true.
+  Test: `foreign_domain_mr_bind_is_refused_on_tcp` (SAFE + DOMAIN plain
+  `tcp` domains on one fabric: both cross pairs `-FI_EINVAL`, both
+  same-domain controls tcp's own `-FI_ENOSYS`). It fails on main with
+  `-FI_ENOSYS` for the cross pair.
+
+### Changed (docs)
+
+- **`ProgressHandle` SAFETY point 2** no longer says every util counter's
+  read walks `ep_list`. That holds for shm and rxm (`ofi_cntr_progress`);
+  plain tcp's counter read (`xnet_cntr_read`, or `ofi_cntr_read` ->
+  `xnet_cntr_progress`, by wait object) runs `xnet_progress` on the
+  counter's own domain instead. Both stay inside the counter's domain.
+  Same correction in `ProgressHandle::progress`, `check_same_domain`'s
+  docs, README's threading paragraph and `probes/progress_probes.md`
+  (cross-domain binds).
+
 ## v0.1.0-dev — #11: hints builder, granted attributes, progress handle, counter bind flags
 
 ### Added

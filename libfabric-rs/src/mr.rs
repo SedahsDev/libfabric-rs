@@ -183,6 +183,10 @@ impl MrAttr {
 pub struct Mr<'d> {
     fid: *mut fi_sys::bindings::fid_mr,
     len: usize,
+    /// The domain this region was registered on (identity comparison
+    /// only, never dereferenced): [`Mr::bind_ep`] refuses an endpoint
+    /// of any other domain before `fi_mr_bind`.
+    domain: *const fi_sys::bindings::fid_domain,
     _domain: PhantomData<&'d Domain<'d>>,
 }
 
@@ -236,6 +240,7 @@ impl<'d> Domain<'d> {
         Ok(Mr {
             fid,
             len: buf.len(),
+            domain: self.as_ptr(),
             _domain: PhantomData,
         })
     }
@@ -275,6 +280,7 @@ impl<'d> Domain<'d> {
         Ok(Mr {
             fid,
             len: buf.len(),
+            domain: self.as_ptr(),
             _domain: PhantomData,
         })
     }
@@ -308,6 +314,18 @@ impl<'d> Mr<'d> {
     /// Flags are 0, per fi_mr(3): "When binding the memory region to an
     /// endpoint, flags should be 0."
     ///
+    /// Same-domain check: `ep` must have been created on the domain this
+    /// region was registered on. A `Mr` and an `Ep` of two different
+    /// domains of one fabric satisfy the shared `'d` lifetime, so this
+    /// is checked at run time: an endpoint of any other domain is
+    /// refused with `-FI_EINVAL` BEFORE `fi_mr_bind` (no libfabric call
+    /// is made; `self` is dropped, closing the unbound region), the
+    /// same comparison every other bind in this crate makes
+    /// (`Domain::check_same_domain`). fi_mr(3) defines no cross-domain
+    /// MR binding, and the providers differ on what they do with one
+    /// (CXI 1.22 refuses it with `-FI_EINVAL`, tcp/shm/rxm wire no MR
+    /// bind op at all), so the crate refuses it uniformly.
+    ///
     /// Error behavior: `self` is consumed on every path, so on `Err`
     /// the region is closed (the MR freed, its key dead) — the error
     /// says why the endpoint binding did not happen. Providers that
@@ -326,6 +344,9 @@ impl<'d> Mr<'d> {
         self,
         ep: &'e crate::ep::Ep<'d, 'av, 'tx, 'rx, 'c, 'sr, 'eq>,
     ) -> Result<MrEp<'d, 'e, 'av, 'tx, 'rx, 'c, 'sr, 'eq>, Error> {
+        // Refuse an endpoint of another domain before any libfabric
+        // call (on Err, `self` drops here and closes the unbound MR).
+        crate::domain::ensure_same_domain(ep.domain_ptr(), self.domain)?;
         // SAFETY: `self.fid` is the live owned MR handle; `ep.as_ptr`
         // is the live enabled endpoint handle (borrowed for 'e, so it
         // cannot drop while the returned MrEp lives); flags 0 is what

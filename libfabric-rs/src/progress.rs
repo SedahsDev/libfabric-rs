@@ -153,25 +153,41 @@ pub struct ProgressHandle<'c> {
 //    real `ep->lock` (prov/util/src/util_ep.c installs OFI_LOCK_NOOP for
 //    every other model), its CQs a real `cq_lock` (util_cq.c: NOOP for
 //    DOMAIN/COMPLETION), its counters a real `ep_list_lock`.
-// 2. What `fi_cntr_read` reaches stays inside that SAFE domain. On a
-//    util counter it calls `ofi_cntr_progress`, which walks the
-//    counter's `ep_list` and progresses EVERY bound endpoint, and each
-//    of those writes into its own bound CQs, counters, AV and srx.
-//    libfabric 1.22 does not check domains at bind time
-//    (`ofi_ep_bind_cntr` accepts a counter of any domain on the
-//    fabric; a SAFE counter bound to an FI_THREAD_DOMAIN endpoint binds
-//    and enables on `tcp` and `shm`, `probes/progress_probes.md` S3),
-//    so THIS CRATE does: every bind it performs (`Domain::endpoint*`
-//    via `ep_bring_up`, the SEP AV and context CQ binds) refuses an AV,
-//    CQ, counter or srx opened on another domain with -FI_EINVAL BEFORE
-//    calling `fi_ep_bind` (`Domain::check_same_domain`), and the crate
-//    has no other bind path (and no unsafe cross-domain bind either).
-//    Therefore the endpoint list `fi_cntr_read` walks contains only
-//    endpoints of the checked SAFE domain, and every object their
-//    progress touches belongs to it (the fabric-scoped EQ excepted:
-//    util EQs always lock a real mutex). It does not matter whether
-//    the bind happens before or after the handle exists: every bind
-//    went through that check.
+// 2. What `fi_cntr_read` reaches stays inside that SAFE domain. The
+//    1.22 providers differ in HOW a counter read progresses:
+//    - shm and rxm counters install the util `ofi_cntr_progress`
+//      (smr_cntr.c, rxm_domain.c): `ofi_cntr_read` calls it, it walks
+//      the counter's `ep_list` and progresses EVERY bound endpoint, and
+//      each of those writes into its own bound CQs, counters, AV and
+//      srx. (`tcp;ofi_rxm` is this case: the counter is rxm's.)
+//    - plain tcp's own counter does NOT walk `ep_list`: its read
+//      (`xnet_cntr_read`, or `ofi_cntr_read` -> `xnet_cntr_progress`,
+//      depending on the counter's wait object; prov/tcp/src/xnet_cq.c)
+//      runs `xnet_progress` on the progress engine of the counter's
+//      OWN domain (`xnet_cntr2_progress`, xnet.h).
+//    Both shapes reach only the counter's domain and the endpoints
+//    bound to the counter. (Other providers are not audited here; for
+//    them the argument rests on point 1's FI_THREAD_SAFE promise plus
+//    the crate-side bind check below, which is provider-independent.)
+//    libfabric 1.22 does not check domains at
+//    bind time (`ofi_ep_bind_cntr` accepts a counter of any domain on
+//    the fabric; a SAFE counter bound to an FI_THREAD_DOMAIN endpoint
+//    binds and enables on `tcp` and `shm`, `probes/progress_probes.md`
+//    S3), so THIS CRATE does: every bind it performs refuses an object
+//    of another domain with -FI_EINVAL before the libfabric bind call.
+//    `Domain::endpoint*` (via `ep_bring_up`) and the SEP AV and
+//    context CQ binds refuse a foreign AV, CQ, counter or srx before
+//    `fi_ep_bind` (`Domain::check_same_domain`); `Mr::bind_ep` refuses
+//    a foreign endpoint before `fi_mr_bind` (`ensure_same_domain`; not
+//    on the `fi_cntr_read` path, since in 1.22 util only
+//    `ofi_ep_bind_cntr`, reached from `fi_ep_bind`, inserts into a
+//    counter's `ep_list`, but checked so the rule has no exception).
+//    The crate has no other bind path (and no unsafe cross-domain bind
+//    either). Therefore every endpoint bound to the counter belongs to
+//    the checked SAFE domain, and every object their progress touches
+//    belongs to it (the fabric-scoped EQ excepted: util EQs always lock
+//    a real mutex). It does not matter whether the bind happens before
+//    or after the handle exists: every bind went through that check.
 // 3. The handle BORROWS the counter (`'c`), and the borrow chain
 //    `Cntr<'d>` -> `Domain<'f>` -> `Fabric` means none of the three can
 //    be closed while the handle lives, so the fid is never dangling.
@@ -203,7 +219,9 @@ impl ProgressHandle<'_> {
     /// (`fi_cntr_read`) and return its current value. Never blocks.
     /// On 1.22.0 rxm, `ofi_cntr_read` runs the counter's progress
     /// function (the bound endpoints' progress engine) before reading
-    /// (prov/util/src/util_cntr.c).
+    /// (prov/util/src/util_cntr.c). A plain-tcp counter's read instead
+    /// runs the progress engine of the counter's own domain
+    /// (`xnet_progress`, prov/tcp/src/xnet_cq.c).
     ///
     /// The value is informational: the counter keeps counting the
     /// operations bound to it, and the owning thread reads it the usual
@@ -417,6 +435,88 @@ mod tests {
         // The handle taken before the binds still progresses, now with
         // exactly one (same-domain) endpoint on its counter.
         assert_eq!(handle.progress(), 0);
+        drop(safe_ep);
+        drop(weak_ep);
+    }
+
+    /// `Mr::bind_ep` refuses an endpoint of another domain (issue #14):
+    /// a SAFE and a DOMAIN plain-`tcp` domain on one fabric, an MR on
+    /// each, an endpoint on each. Both cross pairs answer -FI_EINVAL
+    /// from the crate's check. The same-domain controls answer
+    /// -FI_ENOSYS: 1.22.0 tcp wires no MR bind op (`xnet_mr_fi_ops.bind
+    /// = fi_no_bind`, prov/tcp/src/xnet_domain.c), so the provider would
+    /// answer -FI_ENOSYS to the cross pairs too if `fi_mr_bind` were
+    /// reached; the EINVALs are therefore the crate's refusal, made
+    /// before any libfabric call.
+    #[test]
+    fn foreign_domain_mr_bind_is_refused_on_tcp() {
+        use crate::av::{Av, AvAttr};
+        use crate::cq::{Cq, CqAttr, CqFormat};
+        use crate::mr::MrAccess;
+        let einval = -(fi_sys::bindings::FI_EINVAL as i32);
+        let enosys = -(fi_sys::bindings::FI_ENOSYS as i32);
+        let (safe_list, weak_list) = safe_and_domain_infos("tcp");
+        let safe_info = safe_list
+            .iter()
+            .find(|i| i.provider() == "tcp" && i.threading() == Threading::Safe)
+            .expect("a plain tcp record granting FI_THREAD_SAFE");
+        let weak_info = weak_list
+            .iter()
+            .find(|i| i.provider() == "tcp" && i.threading() == Threading::Domain)
+            .expect("plain tcp grants FI_THREAD_DOMAIN when hinted (1.22.0)");
+        let fabric = Fabric::new(&safe_info).expect("fi_fabric");
+        let safe = Domain::new(&fabric, &safe_info).expect("SAFE fi_domain");
+        let weak = Domain::new(&fabric, &weak_info).expect("DOMAIN fi_domain on the same fabric");
+        assert_eq!(safe.threading(), Threading::Safe);
+        assert_eq!(weak.threading(), Threading::Domain);
+
+        let safe_av = Av::new(&safe, &AvAttr::new()).expect("safe av");
+        let safe_cq = Cq::new(&safe, &CqAttr::new(CqFormat::Tagged)).expect("safe cq");
+        let weak_av = Av::new(&weak, &AvAttr::new()).expect("weak av");
+        let weak_cq = Cq::new(&weak, &CqAttr::new(CqFormat::Tagged)).expect("weak cq");
+        let safe_ep = safe
+            .endpoint(&safe_info, &safe_av, &safe_cq, &safe_cq)
+            .expect("same-domain SAFE endpoint");
+        let weak_ep = weak
+            .endpoint(&weak_info, &weak_av, &weak_cq, &weak_cq)
+            .expect("same-domain DOMAIN endpoint");
+
+        let access = MrAccess::READ | MrAccess::REMOTE_READ | MrAccess::REMOTE_WRITE;
+        let buf_safe = [0u8; 64];
+        let buf_weak = [0u8; 64];
+        let code = |r: Result<
+            crate::mr::MrEp<'_, '_, '_, '_, '_, '_, '_, '_>,
+            crate::error::Error,
+        >| { r.err().map(|e| e.0) };
+
+        // Cross pairs, both directions: the crate's -FI_EINVAL.
+        let mr = safe.mr_reg(&buf_safe, access, 1).expect("safe fi_mr_reg");
+        assert_eq!(
+            code(mr.bind_ep(&weak_ep)),
+            Some(einval),
+            "a SAFE-domain MR bound to a DOMAIN-domain endpoint"
+        );
+        let mr = weak.mr_reg(&buf_weak, access, 2).expect("weak fi_mr_reg");
+        assert_eq!(
+            code(mr.bind_ep(&safe_ep)),
+            Some(einval),
+            "a DOMAIN-domain MR bound to a SAFE-domain endpoint"
+        );
+
+        // Same-domain controls: the check lets them through to
+        // fi_mr_bind, and tcp's own answer comes back.
+        let mr = safe.mr_reg(&buf_safe, access, 3).expect("safe fi_mr_reg");
+        assert_eq!(
+            code(mr.bind_ep(&safe_ep)),
+            Some(enosys),
+            "same-domain SAFE bind must reach fi_mr_bind (tcp: -FI_ENOSYS)"
+        );
+        let mr = weak.mr_reg(&buf_weak, access, 4).expect("weak fi_mr_reg");
+        assert_eq!(
+            code(mr.bind_ep(&weak_ep)),
+            Some(enosys),
+            "same-domain DOMAIN bind must reach fi_mr_bind (tcp: -FI_ENOSYS)"
+        );
         drop(safe_ep);
         drop(weak_ep);
     }
