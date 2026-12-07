@@ -68,7 +68,13 @@
   libfabric accepts every foreign counter/AV/CQ bind, and on `sockets`,
   which accepts a foreign srx and a foreign SEP-context CQ. The tests also
   cover the live `None` grant on a DOMAIN domain. The matrix is in
-  `probes/progress_probes.md` S3.
+  `probes/progress_probes.md` S3. A refused bind makes no libfabric call:
+  the check runs before `fi_endpoint`.
+- Known, pre-existing and not fixed here: on 1.22.0 `sockets`, creating a
+  SEP with contexts on a domain after an srx endpoint went up and down
+  there (srx still open) segfaults in the provider's progress thread
+  (reproduced on main a768035). It is recorded in
+  `probes/progress_probes.md` as a follow-up.
 - `Info::ep_type` reads `fi_ep_attr.type` as a raw `u32` and decodes it.
   It never reads the field as the bindgen enum, so an unknown value is no
   longer undefined behaviour. The signature is unchanged; an unknown value

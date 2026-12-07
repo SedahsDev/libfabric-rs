@@ -122,6 +122,17 @@ on a SEP context (raw sockets does not refuse that one: the crate test
 fails with the check removed). The SEP AV check has no discriminating
 provider here, because sockets already refuses that bind itself.
 
+Two 1.22.0 `sockets` crashes seen while building these tests. Both are
+reachable only through binds the crate now refuses, or are pre-existing:
+- With the crate's srx check disabled, the foreign-srx endpoint binds and
+  enables, and the process then dies with SIGSEGV during teardown.
+- Pre-existing, reproduced on main a768035 with safe code and ONE domain:
+  bring an srx endpoint up and down while the srx stays open, then create
+  a SEP with contexts on the same domain. That segfaults in
+  `sock_pe_progress_rx_ctx` on the provider's progress thread, in most
+  runs. The crate's tests keep srx and SEP work on separate fabrics. A
+  crate-level fix is a follow-up.
+
 ## S4: `FI_TRANSMIT_COMPLETE` on tcp waited for the target
 
 Like delivery complete (≈ 3000.03 ms). Only `op_flags` 0 or
