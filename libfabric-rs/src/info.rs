@@ -7,6 +7,7 @@
 //! [`FabricInfo::iter`] borrows the records as [`Info`] nodes.
 
 use crate::error::{check, Error};
+use crate::hints::{Hints, MsgOrder, OpFlags, Progress, Threading};
 use std::ffi::CStr;
 use std::marker::PhantomData;
 
@@ -243,7 +244,7 @@ impl FabricInfo {
     /// capability set. Returns `-FI_ENODATA` as an error when no provider
     /// matches; treat an `Ok` list as non-empty.
     pub fn get() -> Result<FabricInfo, Error> {
-        FabricInfo::query(std::ptr::null_mut())
+        FabricInfo::query(std::ptr::null())
     }
 
     /// Enumerate providers requiring capability bits (`fi_getinfo` with
@@ -258,20 +259,10 @@ impl FabricInfo {
     /// `FI_RMA`, `FI_ATOMICS`, ...). Returns `-FI_ENODATA` when no
     /// provider matches.
     pub fn get_with_caps(caps: u64) -> Result<FabricInfo, Error> {
-        // SAFETY: fi_shim_allocinfo (fi_allocinfo) either returns a
-        // fully-zeroed fi_info with allocated sub-structs — freed
-        // exactly once below — or NULL, which the assert rejects.
-        let hints: *mut fi_sys::bindings::fi_info =
-            unsafe { fi_sys::bindings::fi_shim_allocinfo() };
-        assert!(!hints.is_null(), "fi_allocinfo failed");
-        // SAFETY: `hints` is the fresh allocinfo struct, writable for
-        // the duration of this function; caps is the only field set.
-        unsafe { (*hints).caps = caps };
-        let list = FabricInfo::query(hints);
-        // SAFETY: `hints` was allocated by fi_shim_allocinfo above and
-        // is freed exactly once, here — after the query that read it.
-        unsafe { fi_sys::bindings::fi_freeinfo(hints) };
-        list
+        // A thin wrapper: the same zeroed fi_allocinfo hint with only
+        // `caps` set, freed after the query (Hints' Drop) — the exact
+        // hint this function built inline before the Hints builder.
+        FabricInfo::get_with_hints(&Hints::new().caps(caps))
     }
 
     /// Negotiate providers for `caps` and the memory-registration
@@ -314,30 +305,27 @@ impl FabricInfo {
     /// registration mode". `caps` uses the `FI_*` capability bits.
     /// Returns `-FI_ENODATA` when no provider matches.
     pub fn get_negotiated(caps: u64, supported_mr_modes: MrMode) -> Result<FabricInfo, Error> {
-        // SAFETY: as get_with_caps — fresh allocinfo hints, one field
-        // pair set (caps + the acked mr_mode bits), freed exactly once
-        // after the query.
-        let hints: *mut fi_sys::bindings::fi_info =
-            unsafe { fi_sys::bindings::fi_shim_allocinfo() };
-        assert!(!hints.is_null(), "fi_allocinfo failed");
-        // SAFETY: `hints` is the fresh allocinfo struct, writable for
-        // the duration of this function; the caps and the mr_mode bits
-        // are the only fields set. The domain_attr sub-struct is
-        // allocated (non-NULL) by fi_allocinfo — asserted below.
-        unsafe {
-            (*hints).caps = caps;
-            let dom = (*hints).domain_attr;
-            assert!(!dom.is_null(), "fi_allocinfo gave a NULL domain_attr");
-            (*dom).mr_mode = supported_mr_modes.bits() as std::os::raw::c_int;
-        }
-        let list = FabricInfo::query(hints);
-        // SAFETY: `hints` was allocated by fi_shim_allocinfo above and
-        // is freed exactly once, here — after the query that read it.
-        unsafe { fi_sys::bindings::fi_freeinfo(hints) };
-        list
+        // A thin wrapper: the zeroed fi_allocinfo hint with exactly the
+        // caps + acked mr_mode pair set, as before the Hints builder.
+        FabricInfo::get_with_hints(&Hints::new().caps(caps).mr_mode(supported_mr_modes))
     }
 
-    fn query(hints: *mut fi_sys::bindings::fi_info) -> Result<FabricInfo, Error> {
+    /// Enumerate providers matching `hints` (`fi_getinfo` with the
+    /// hints' `fi_info`). The returned records carry the GRANTED
+    /// attributes, which can differ from the hints: read them with
+    /// [`Info::threading`], [`Info::data_progress`],
+    /// [`Info::tx_op_flags`], [`Info::tx_msg_order`], ... before relying
+    /// on a hinted behaviour.
+    ///
+    /// Returns `-FI_ENODATA` as an error when no provider accepts the
+    /// hints (for example a provider name that does not exist, or
+    /// `MsgOrder::RAW | MsgOrder::WAW` with `FI_ATOMICS` caps on
+    /// `tcp;ofi_rxm`, which fi_rxm(7) cannot support).
+    pub fn get_with_hints(hints: &Hints) -> Result<FabricInfo, Error> {
+        FabricInfo::query(hints.as_ptr())
+    }
+
+    fn query(hints: *const fi_sys::bindings::fi_info) -> Result<FabricInfo, Error> {
         let mut head: *mut fi_sys::bindings::fi_info = std::ptr::null_mut();
         // SAFETY: `version` is the API this crate was COMPILED AGAINST —
         // hardcoded from the bindings' own version macros, per fi_setup(7):
@@ -348,8 +336,9 @@ impl FabricInfo {
         // a different libfabric.so.1 could negotiate a struct layout these
         // 1.22 bindings do not describe. `head` is a valid out-pointer;
         // node/service are NULL ("match anything"); `hints` is NULL (the
-        // hintless query) or an allocinfo struct the caller keeps alive
-        // until this call returns. On failure head stays NULL.
+        // hintless query) or the allocinfo struct of a live `Hints`
+        // the caller borrows until this call returns (fi_getinfo only
+        // reads it: `const struct fi_info *hints`). On failure head stays NULL.
         let compiled_against = {
             let major = fi_sys::bindings::FI_MAJOR_VERSION;
             let minor = fi_sys::bindings::FI_MINOR_VERSION;
@@ -445,7 +434,9 @@ impl Info<'_> {
 
     /// The domain name, e.g. the interface or device this record targets.
     pub fn domain_name(&self) -> &str {
-        self.cstr(self.domain_attr().name)
+        // SAFETY: `domain_attr_ptr` is the node's non-NULL domain_attr;
+        // `name` is a plain pointer field, read through the raw pointer.
+        self.cstr(unsafe { (*self.domain_attr_ptr()).name })
     }
 
     /// The endpoint type this record builds (`fi_info.ep_attr.type`):
@@ -481,7 +472,9 @@ impl Info<'_> {
     /// defined for an mr_mode bit, it will leave the bit set on
     /// output to fi_getinfo").
     pub fn mr_mode(&self) -> MrMode {
-        MrMode::from_bits(self.domain_attr().mr_mode as u32)
+        // SAFETY: as domain_name: a plain c_int field read through the
+        // raw domain_attr pointer.
+        MrMode::from_bits(unsafe { (*self.domain_attr_ptr()).mr_mode } as u32)
     }
 
     /// The MR key size this record's domains produce
@@ -493,7 +486,77 @@ impl Info<'_> {
     /// openshmem-rs's `0x5EED_0001` heap key does). Probed 1.22.0
     /// `tcp;ofi_rxm`: 8.
     pub fn mr_key_size(&self) -> usize {
-        self.domain_attr().mr_key_size
+        // SAFETY: as domain_name: a plain usize field.
+        unsafe { (*self.domain_attr_ptr()).mr_key_size }
+    }
+
+    /// The GRANTED threading model of this record's domains
+    /// (`domain_attr.threading`). fi_getinfo(3) can raise a hint: on
+    /// 1.22.0 `tcp;ofi_rxm` grants [`Threading::Safe`] for every
+    /// threading hint, `Domain` and `Completion` included (`probes/progress_probes.md`
+    /// S3). Read as a raw value, so an unexpected one is
+    /// [`Threading::Other`], not undefined behaviour.
+    pub fn threading(&self) -> Threading {
+        // SAFETY: the threading field of the node's live domain_attr,
+        // a #[repr(u32)] enum read as raw u32.
+        Threading::from_raw(unsafe {
+            Info::raw_u32(std::ptr::addr_of!((*self.domain_attr_ptr()).threading))
+        })
+    }
+
+    /// The GRANTED data progress model (`domain_attr.data_progress`).
+    /// 1.22.0 `tcp;ofi_rxm`: [`Progress::Manual`] by default,
+    /// [`Progress::Auto`] when hinted. A granted `Auto` is a claim, not
+    /// a measurement (plain `tcp` grants it and does not progress a
+    /// passive target, `probes/progress_probes.md` S1).
+    pub fn data_progress(&self) -> Progress {
+        // SAFETY: as threading(): raw u32 read of a live enum field.
+        Progress::from_raw(unsafe {
+            Info::raw_u32(std::ptr::addr_of!((*self.domain_attr_ptr()).data_progress))
+        })
+    }
+
+    /// The GRANTED control progress model
+    /// (`domain_attr.control_progress`; 1.22.0 `tcp;ofi_rxm`:
+    /// [`Progress::Auto`]).
+    pub fn control_progress(&self) -> Progress {
+        // SAFETY: as threading(): raw u32 read of a live enum field.
+        Progress::from_raw(unsafe {
+            Info::raw_u32(std::ptr::addr_of!(
+                (*self.domain_attr_ptr()).control_progress
+            ))
+        })
+    }
+
+    /// The GRANTED default transmit operation flags
+    /// (`tx_attr.op_flags`). When it contains
+    /// [`OpFlags::DELIVERY_COMPLETE`], transmit completions on endpoints
+    /// built from this record report target visibility, not local
+    /// completion (`probes/progress_probes.md` Q1b).
+    pub fn tx_op_flags(&self) -> OpFlags {
+        OpFlags::from_bits(self.tx_attr().op_flags)
+    }
+
+    /// The GRANTED transmit message ordering (`tx_attr.msg_order`).
+    pub fn tx_msg_order(&self) -> MsgOrder {
+        MsgOrder::from_bits(self.tx_attr().msg_order)
+    }
+
+    /// The GRANTED receive message ordering (`rx_attr.msg_order`).
+    pub fn rx_msg_order(&self) -> MsgOrder {
+        MsgOrder::from_bits(self.rx_attr().msg_order)
+    }
+
+    /// The GRANTED transmit completion ordering (`tx_attr.comp_order`;
+    /// 1.22.0 `tcp;ofi_rxm`: [`MsgOrder::NONE`]).
+    pub fn tx_comp_order(&self) -> MsgOrder {
+        MsgOrder::from_bits(self.tx_attr().comp_order)
+    }
+
+    /// The largest buffer an inject operation accepts
+    /// (`tx_attr.inject_size`, bytes; 64 on 1.22.0 `tcp;ofi_rxm`).
+    pub fn inject_size(&self) -> usize {
+        self.tx_attr().inject_size
     }
 
     /// The raw `fi_info` pointer, for the crate-internal bootstrap calls
@@ -533,9 +596,43 @@ impl Info<'_> {
         unsafe { &*p }
     }
 
-    fn domain_attr(&self) -> &fi_sys::bindings::fi_domain_attr {
+    /// The node's `fi_domain_attr`, as a RAW pointer on purpose: the
+    /// struct holds three bindgen Rust enums (`threading`,
+    /// `control_progress`, `data_progress`, plus `resource_mgmt` and
+    /// `av_type`) whose values come from C. A value outside the 1.22
+    /// set would make a `&fi_domain_attr` (or a copy of the struct)
+    /// refer to an invalid Rust enum, so callers read single fields
+    /// through this pointer, and the enum fields as raw `u32`
+    /// ([`Info::raw_u32`]).
+    fn domain_attr_ptr(&self) -> *const fi_sys::bindings::fi_domain_attr {
         let p = self.info().domain_attr;
         assert!(!p.is_null(), "fi_info.domain_attr is NULL");
+        p
+    }
+
+    /// Read a `#[repr(u32)]` enum field as its raw value, never as the
+    /// Rust enum (see [`Info::domain_attr_ptr`]).
+    ///
+    /// SAFETY contract: `field` points at a live, aligned 4-byte enum
+    /// field of a struct owned by this record.
+    unsafe fn raw_u32<T>(field: *const T) -> u32 {
+        debug_assert_eq!(std::mem::size_of::<T>(), 4);
+        field.cast::<u32>().read()
+    }
+
+    fn tx_attr(&self) -> &fi_sys::bindings::fi_tx_attr {
+        // SAFETY: as info(): tx_attr is a sub-struct the list filled in
+        // and owns for as long as the node lives; it holds only integer
+        // fields, so a shared reference is valid for any C value.
+        let p = self.info().tx_attr;
+        assert!(!p.is_null(), "fi_info.tx_attr is NULL");
+        unsafe { &*p }
+    }
+
+    fn rx_attr(&self) -> &fi_sys::bindings::fi_rx_attr {
+        // SAFETY: as tx_attr (integer fields only).
+        let p = self.info().rx_attr;
+        assert!(!p.is_null(), "fi_info.rx_attr is NULL");
         unsafe { &*p }
     }
 
@@ -725,6 +822,131 @@ mod tests {
                 info.provider(),
                 info.mr_mode()
             );
+        }
+    }
+
+    /// The backend caps openshmem-rs hints with (and the probe used).
+    fn rma_caps() -> u64 {
+        (fi_sys::bindings::FI_MSG | fi_sys::bindings::FI_TAGGED) as u64
+            | (fi_sys::bindings::FI_RMA | fi_sys::bindings::FI_ATOMICS) as u64
+    }
+
+    /// Every Hints knob set at once, read back as GRANTED values on
+    /// `tcp;ofi_rxm` (the values asserted were measured on 1.22.0
+    /// first: threading SAFE, AUTO data progress granted when hinted,
+    /// DELIVERY_COMPLETE echoed, the RMA ordering classes granted).
+    #[test]
+    fn hints_round_trip_every_knob_on_rxm() {
+        let acked = MrMode::ENDPOINT | MrMode::ALLOCATED;
+        let order = MsgOrder::RMA_RAW | MsgOrder::RMA_WAW;
+        let hints = Hints::new()
+            .caps(rma_caps())
+            .mr_mode(acked)
+            .ep_type(fi_sys::bindings::fi_ep_type::FI_EP_RDM)
+            .provider("tcp;ofi_rxm")
+            .threading(Threading::Safe)
+            .data_progress(Progress::Auto)
+            .control_progress(Progress::Auto)
+            .tx_op_flags(OpFlags::DELIVERY_COMPLETE)
+            .msg_order(order);
+        let list = FabricInfo::get_with_hints(&hints).expect("rxm with every knob");
+        assert!(!list.is_empty());
+        for info in list.iter() {
+            assert_eq!(info.provider(), "tcp;ofi_rxm");
+            assert_eq!(info.caps() & rma_caps(), rma_caps());
+            assert!(acked.contains(info.mr_mode()), "mr_mode {}", info.mr_mode());
+            assert_eq!(
+                info.ep_type() as u32,
+                fi_sys::bindings::fi_ep_type::FI_EP_RDM as u32
+            );
+            assert_eq!(info.threading(), Threading::Safe);
+            assert_eq!(info.data_progress(), Progress::Auto);
+            assert_eq!(info.control_progress(), Progress::Auto);
+            assert!(
+                info.tx_op_flags().contains(OpFlags::DELIVERY_COMPLETE),
+                "tx_op_flags {}",
+                info.tx_op_flags()
+            );
+            assert!(
+                info.tx_msg_order().contains(order),
+                "tx {}",
+                info.tx_msg_order()
+            );
+            assert!(
+                info.rx_msg_order().contains(order),
+                "rx {}",
+                info.rx_msg_order()
+            );
+            // rxm grants no completion ordering (measured: FI_ORDER_NONE).
+            assert_eq!(info.tx_comp_order(), MsgOrder::NONE);
+            assert!(info.inject_size() > 0);
+        }
+    }
+
+    /// Without progress/op-flag hints, rxm's grant is MANUAL data
+    /// progress, no default completion level (local completion), and
+    /// still FI_THREAD_SAFE: the baseline the passive-progress tests
+    /// (tests/progress_handle.rs) start from. A weaker threading hint
+    /// is raised to SAFE (`probes/progress_probes.md` S3).
+    #[test]
+    fn hints_rxm_defaults_are_manual_local_and_thread_safe() {
+        for threading in [Threading::Unspec, Threading::Domain, Threading::Completion] {
+            let hints = Hints::new()
+                .caps(rma_caps())
+                .provider("tcp;ofi_rxm")
+                .threading(threading);
+            let list = FabricInfo::get_with_hints(&hints).expect("rxm default");
+            for info in list.iter() {
+                assert_eq!(info.threading(), Threading::Safe, "hint {threading:?}");
+                assert_eq!(info.data_progress(), Progress::Manual);
+                assert!(!info.tx_op_flags().contains(OpFlags::DELIVERY_COMPLETE));
+            }
+        }
+    }
+
+    /// `provider` restricts the list: a core name also returns the
+    /// layered stacks over it ("tcp" lists "tcp" and "tcp;ofi_rxm"
+    /// records, measured), a layered name returns only that stack.
+    #[test]
+    fn hints_provider_selects_the_provider() {
+        for name in ["tcp;ofi_rxm", "sockets"] {
+            let caps = (fi_sys::bindings::FI_MSG | fi_sys::bindings::FI_TAGGED) as u64;
+            let list = FabricInfo::get_with_hints(&Hints::new().caps(caps).provider(name))
+                .unwrap_or_else(|e| panic!("provider {name}: {e}"));
+            for info in list.iter() {
+                assert_eq!(info.provider(), name);
+            }
+        }
+        let list = FabricInfo::get_with_hints(&Hints::new().provider("tcp")).expect("tcp");
+        let names: std::collections::BTreeSet<String> =
+            list.iter().map(|i| i.provider().to_string()).collect();
+        assert!(names.contains("tcp"), "{names:?}");
+        for n in &names {
+            assert!(n == "tcp" || n.starts_with("tcp;"), "{n} under a tcp hint");
+        }
+    }
+
+    /// Hints no provider can meet return the existing no-data error,
+    /// not a panic: a provider name that does not exist, and generic
+    /// RAW|WAW ordering with FI_ATOMICS on rxm (fi_rxm(7) cannot
+    /// support it; measured -FI_ENODATA).
+    #[test]
+    fn hints_impossible_return_enodata() {
+        let enodata = -(fi_sys::bindings::FI_ENODATA as i32);
+        match FabricInfo::get_with_hints(&Hints::new().provider("no-such-provider")) {
+            Err(e) => assert_eq!(e.0, enodata),
+            Ok(l) => panic!("bogus provider matched {} records", l.len()),
+        }
+        let hints = Hints::new()
+            .caps(rma_caps())
+            .provider("tcp;ofi_rxm")
+            .msg_order(MsgOrder::RAW | MsgOrder::WAW);
+        match FabricInfo::get_with_hints(&hints) {
+            Err(e) => assert_eq!(e.0, enodata),
+            Ok(l) => panic!(
+                "rxm + FI_ATOMICS granted generic RAW|WAW ({} records)",
+                l.len()
+            ),
         }
     }
 

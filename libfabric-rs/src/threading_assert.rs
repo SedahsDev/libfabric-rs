@@ -82,4 +82,21 @@ mod asserts {
 
     // Error is a plain negative-errno value: thread-safe by construction.
     assert_impl_all!(crate::error::Error: Send, Sync);
+
+    // #11: the fi_getinfo hints own an allocinfo'd fi_info (raw
+    // pointer): pinned like every handle.
+    assert_not_impl_any!(crate::hints::Hints: Send, Sync);
+    // The ONE justified Send handle: ProgressHandle moves to a progress
+    // thread, justified by the FI_THREAD_SAFE grant that
+    // Domain::progress_handle checks at runtime (SAFETY text on the
+    // unsafe impl in src/progress.rs). Not Sync: no caller needs one
+    // handle shared by several threads, so that is not promised.
+    assert_impl_all!(crate::progress::ProgressHandle<'static>: Send);
+    assert_not_impl_any!(crate::progress::ProgressHandle<'static>: Sync);
+    // The plain values are thread-safe by construction.
+    assert_impl_all!(crate::hints::Threading: Send, Sync);
+    assert_impl_all!(crate::hints::Progress: Send, Sync);
+    assert_impl_all!(crate::hints::OpFlags: Send, Sync);
+    assert_impl_all!(crate::hints::MsgOrder: Send, Sync);
+    assert_impl_all!(crate::cntr::CntrBind: Send, Sync);
 }
