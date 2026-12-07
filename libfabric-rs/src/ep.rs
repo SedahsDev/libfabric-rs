@@ -28,7 +28,8 @@ use std::marker::PhantomData;
 /// Two optional resources ride the same bind-before-enable lifecycle
 /// through dedicated constructors: completion counters
 /// ([`Domain::endpoint_cntr`], TX with `FI_SEND` + RX with
-/// `FI_RECV`), a shared receive context
+/// `FI_RECV`; [`Domain::endpoint_cntr_with`] for explicit
+/// [`CntrBind`] flags), a shared receive context
 /// ([`Domain::endpoint_srx`], flags 0), or both
 /// ([`Domain::endpoint_cntr_srx`]); Epic 5 adds the event queue of
 /// the collective join lifecycle ([`Domain::endpoint_coll`], flags 0
