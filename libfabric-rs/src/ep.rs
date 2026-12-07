@@ -91,14 +91,13 @@ impl<'d> Domain<'d> {
         tx: &'tx Cq<'d>,
         rx: &'rx Cq<'d>,
     ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'd, 'd, 'd>, Error> {
-        let fid = self.ep_create(info)?;
         // SAFETY: `fid` is the live owned endpoint handle; the bound
         // fids are live (borrowed for the endpoint's whole lifetime);
         // flags are the fi_ep_bind(3) completion-route bits; fi_enable
         // takes no arguments. All calls only touch libfabric state
         // through valid handles. On failure bring_up closes the ep.
-        self.ep_bring_up(
-            fid,
+        let fid = self.ep_bring_up(
+            info,
             &[BindStep::av(av), BindStep::cq_tx(tx), BindStep::cq_rx(rx)],
         )?;
         Ok(Ep {
@@ -199,12 +198,11 @@ impl<'d> Domain<'d> {
         rx_cntr: &'c Cntr<'d>,
         rx_bind: CntrBind,
     ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'd, 'd>, Error> {
-        let fid = self.ep_create(info)?;
         // SAFETY: as endpoint(), plus two live counter handles bound
         // with the caller's fi_ep_bind(3) counter flags (CntrBind can
         // only carry the named FI_* bind bits).
-        self.ep_bring_up(
-            fid,
+        let fid = self.ep_bring_up(
+            info,
             &[
                 BindStep::av(av),
                 BindStep::cq_tx(tx),
@@ -246,11 +244,10 @@ impl<'d> Domain<'d> {
         rx: &'rx Cq<'d>,
         srx: &'sr Srx<'d>,
     ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'd, 'sr, 'd>, Error> {
-        let fid = self.ep_create(info)?;
         // SAFETY: as endpoint(), plus the live srx handle bound with
         // flags 0 (the only bind the shared-context model defines).
-        self.ep_bring_up(
-            fid,
+        let fid = self.ep_bring_up(
+            info,
             &[
                 BindStep::av(av),
                 BindStep::cq_tx(tx),
@@ -297,11 +294,10 @@ impl<'d> Domain<'d> {
         rx_cntr: &'c Cntr<'d>,
         srx: &'sr Srx<'d>,
     ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'sr, 'd>, Error> {
-        let fid = self.ep_create(info)?;
         // SAFETY: as endpoint_cntr(), plus the live srx handle bound
         // with flags 0.
-        self.ep_bring_up(
-            fid,
+        let fid = self.ep_bring_up(
+            info,
             &[
                 BindStep::av(av),
                 BindStep::cq_tx(tx),
@@ -369,12 +365,11 @@ impl<'d> Domain<'d> {
             // (fix-probe N2).
             return Err(Error(-(fi_sys::bindings::FI_ENOSYS as i32)));
         }
-        let fid = self.ep_create(info)?;
         // SAFETY: as endpoint(), plus the live EQ handle bound with
         // flags 0 (fi_ep_bind(3) reserves no EQ bind flags; the probe
         // binds its EQ exactly this way before enabling).
-        self.ep_bring_up(
-            fid,
+        let fid = self.ep_bring_up(
+            info,
             &[
                 BindStep::av(av),
                 BindStep::eq(eq),
@@ -427,33 +422,29 @@ impl<'d> Domain<'d> {
         Ok(fid)
     }
 
-    /// The bind → enable tail shared by every public constructor:
+    /// The full bring-up shared by every public constructor: refuse a
+    /// resource of another domain, create the endpoint (`fi_endpoint`),
     /// bind each resource with its fi_ep_bind(3) flags, then
     /// `fi_enable`. On any step's failure the partially-built endpoint
     /// is closed and the error returned — no handle leaks.
     fn ep_bring_up(
         &self,
-        fid: *mut fi_sys::bindings::fid_ep,
+        info: &Info<'_>,
         binds: &[BindStep],
-    ) -> Result<(), Error> {
-        // Refuse a resource from another domain BEFORE any fi_ep_bind
-        // (libfabric 1.22 would accept it: see
-        // Domain::check_same_domain). The endpoint was created on
-        // `self`, so `self` is the endpoint's domain.
+    ) -> Result<*mut fi_sys::bindings::fid_ep, Error> {
+        // Refuse a resource from another domain BEFORE anything is
+        // created or bound (libfabric 1.22 would accept the bind: see
+        // Domain::check_same_domain). The endpoint is created on
+        // `self`, so `self` is the endpoint's domain. A refused call
+        // makes no libfabric call at all.
         if let Some(e) = binds
             .iter()
             .filter_map(|step| step.domain)
             .find_map(|d| self.check_same_domain(d).err())
         {
-            // SAFETY: `fid` is the live, owned endpoint handle created
-            // by ep_create and not yet bound to anything; closing it is
-            // the no-leak path, and the error return drops the only
-            // reference to it.
-            unsafe {
-                fi_sys::bindings::fi_shim_close(fid as *mut fi_sys::bindings::fid);
-            }
             return Err(e);
         }
+        let fid = self.ep_create(info)?;
         // SAFETY: `fid` is the live endpoint handle just created; the
         // bound fids are live (borrowed for the endpoint's whole
         // lifetime in the callers' signatures); flags are the
@@ -492,7 +483,7 @@ impl<'d> Domain<'d> {
             }
             return Err(e);
         }
-        Ok(())
+        Ok(fid)
     }
 }
 
