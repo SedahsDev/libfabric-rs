@@ -64,8 +64,11 @@
   domain, whose util locks are no-ops, so the `Send` justification needed
   this check. `Cq`, `Av` and `Srx` now record their domain like `Cntr`.
   The `ProgressHandle` SAFETY text carries the full argument. Tested on
-  `tcp`, where a SAFE domain and a DOMAIN domain share one fabric, and on
-  `sockets` for the SEP binds.
+  `tcp`, where a SAFE domain and a DOMAIN domain share one fabric and raw
+  libfabric accepts every foreign counter/AV/CQ bind, and on `sockets`,
+  which accepts a foreign srx and a foreign SEP-context CQ. The tests also
+  cover the live `None` grant on a DOMAIN domain. The matrix is in
+  `probes/progress_probes.md` S3.
 - `Info::ep_type` reads `fi_ep_attr.type` as a raw `u32` and decodes it.
   It never reads the field as the bindgen enum, so an unknown value is no
   longer undefined behaviour. The signature is unchanged; an unknown value

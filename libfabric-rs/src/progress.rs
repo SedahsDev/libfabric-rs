@@ -421,12 +421,15 @@ mod tests {
         drop(weak_ep);
     }
 
-    /// The SEP binds (AV at `scalable_ep`, CQ at `tx_context` /
-    /// `rx_context`) refuse a foreign domain too. Scalable endpoints are
-    /// live only on `sockets` (sep.rs matrix); no sockets record means a
-    /// loud skip.
+    /// The srx bind and the SEP binds (AV at `scalable_ep`, CQ at
+    /// `tx_context` / `rx_context`) refuse a foreign domain too, on
+    /// `sockets` (the one provider here with both srx and SEPs). Raw
+    /// 1.22.0 `sockets` ACCEPTS a foreign srx (measured with the crate
+    /// check disabled, probes/progress_probes.md S3), so that assertion
+    /// is the crate's check; sockets itself already refuses a foreign
+    /// AV/CQ. No sockets record means a loud skip.
     #[test]
-    fn foreign_domain_sep_binds_are_refused_on_sockets() {
+    fn foreign_domain_srx_and_sep_binds_are_refused_on_sockets() {
         use crate::av::{Av, AvAttr};
         use crate::cq::{Cq, CqAttr, CqFormat};
         let einval = -(fi_sys::bindings::FI_EINVAL as i32);
@@ -448,6 +451,19 @@ mod tests {
         let av_b = Av::new(&b, &AvAttr::new()).expect("av b");
         let cq_a = Cq::new(&a, &CqAttr::new(CqFormat::Tagged)).expect("cq a");
         let cq_b = Cq::new(&b, &CqAttr::new(CqFormat::Tagged)).expect("cq b");
+        let srx_a = a.srx_context(&info).expect("srx on domain a");
+        let srx_b = b.srx_context(&info).expect("srx on domain b");
+        assert_eq!(
+            b.endpoint_srx(&info, &av_b, &cq_b, &cq_b, &srx_a)
+                .err()
+                .map(|e| e.0),
+            Some(einval),
+            "endpoint_srx took a foreign srx"
+        );
+        let ep = b
+            .endpoint_srx(&info, &av_b, &cq_b, &cq_b, &srx_b)
+            .expect("same-domain srx endpoint");
+        drop(ep);
         assert_eq!(
             b.scalable_ep(&info, &av_a, 1, 1).err().map(|e| e.0),
             Some(einval),

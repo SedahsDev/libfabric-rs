@@ -101,6 +101,27 @@ but SAFE), racing the owner thread. That is why every bind in this crate
 refuses an AV, CQ, counter or srx of another domain with `-FI_EINVAL`
 before calling `fi_ep_bind` (`Domain::check_same_domain`).
 
+The crate-level matrix for 1.22.0 on Beast. The left column is the crate
+with its domain check disabled (raw libfabric behaviour through the same
+constructors). The right column is the crate as shipped. "weak" is the
+`FI_THREAD_DOMAIN` domain and "safe" the `FI_THREAD_SAFE` domain, both on
+one fabric (RDM, caps `FI_MSG|FI_TAGGED`).
+
+| bind | tcp raw | shm raw | sockets raw | crate (all three) |
+|---|---|---|---|---|
+| safe counter → weak endpoint (TX or RX) | bound + enabled | bound + enabled | `-FI_EINVAL` | `-FI_EINVAL` |
+| weak counter → safe endpoint | bound + enabled | bound + enabled | `-FI_EINVAL` | `-FI_EINVAL` |
+| foreign AV / TX CQ / RX CQ | bound + enabled | bound + enabled | `-FI_EINVAL` | `-FI_EINVAL` |
+| foreign srx | (tcp srx unusable: `-FI_EINVAL` even same-domain) | (no srx) | **bound + enabled** | `-FI_EINVAL` |
+| SEP with a foreign AV | `-FI_ENOSYS` (no SEPs) | `-FI_ENOSYS` | `-FI_EINVAL` | `-FI_EINVAL` |
+| same-domain endpoint (control) | bound + enabled | bound + enabled | bound + enabled | bound + enabled |
+
+The crate's tests assert the discriminating cells: `tcp` for the
+counter/AV/CQ binds, and `sockets` for the srx bind and for a foreign CQ
+on a SEP context (raw sockets does not refuse that one: the crate test
+fails with the check removed). The SEP AV check has no discriminating
+provider here, because sockets already refuses that bind itself.
+
 ## S4: `FI_TRANSMIT_COMPLETE` on tcp waited for the target
 
 Like delivery complete (≈ 3000.03 ms). Only `op_flags` 0 or
