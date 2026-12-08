@@ -95,11 +95,17 @@ endpoint of the DOMAIN domain in raw C. On `tcp` and `shm`, `fi_ep_bind`
 returned 0 and `fi_enable` returned 0. On `sockets`, `fi_ep_bind`
 returned `-FI_EINVAL`. 1.22 util does not compare domains
 (`ofi_ep_bind_cntr`). Such a bind would let `fi_cntr_read` on the SAFE
-counter (`ofi_cntr_progress` walks every bound endpoint) progress an
-endpoint whose `ep->lock` is `OFI_LOCK_NOOP` (`util_ep.c`, every model
-but SAFE), racing the owner thread. That is why every bind in this crate
-refuses an AV, CQ, counter or srx of another domain with `-FI_EINVAL`
-before calling `fi_ep_bind` (`Domain::check_same_domain`).
+counter progress an endpoint whose `ep->lock` is `OFI_LOCK_NOOP`
+(`util_ep.c`, every model but SAFE), racing the owner thread: on `shm`
+(and rxm) the counter's read is `ofi_cntr_progress`, which walks every
+bound endpoint. (Plain `tcp`'s counter read does not walk the bound
+endpoints: `xnet_cntr_read` / `xnet_cntr_progress` run `xnet_progress`
+on the counter's own domain, prov/tcp/src/xnet_cq.c. The crate refuses
+the bind on every provider all the same.) That is why every bind in this
+crate refuses an AV, CQ, counter or srx of another domain with
+`-FI_EINVAL` before calling `fi_ep_bind` (`Domain::check_same_domain`),
+and `Mr::bind_ep` refuses an endpoint of another domain before
+`fi_mr_bind`.
 
 The crate-level matrix for 1.22.0 on Beast. The left column is the crate
 with its domain check disabled (raw libfabric behaviour through the same

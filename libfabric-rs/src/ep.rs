@@ -63,6 +63,10 @@ pub struct Ep<'d, 'av, 'tx, 'rx, 'c, 'sr, 'eq> {
     /// derefs a NULL `util_coll_ep` inside `rxm_join_coll`
     /// (`probes/epic5_fix_probe.c` cell N2; prov/rxm/src/rxm_ep.c).
     from_coll_info: bool,
+    /// The domain this endpoint was created on (identity comparison
+    /// only, never dereferenced): what [`Mr::bind_ep`](crate::mr::Mr::bind_ep)
+    /// compares against the MR's own domain before `fi_mr_bind`.
+    domain: *const fi_sys::bindings::fid_domain,
     _domain: PhantomData<&'d Domain<'d>>,
     _av: PhantomData<&'av Av<'d>>,
     _tx_cq: PhantomData<&'tx Cq<'d>>,
@@ -103,6 +107,7 @@ impl<'d> Domain<'d> {
         Ok(Ep {
             fid,
             from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
+            domain: self.as_ptr(),
             _domain: PhantomData,
             _av: PhantomData,
             _tx_cq: PhantomData,
@@ -214,6 +219,7 @@ impl<'d> Domain<'d> {
         Ok(Ep {
             fid,
             from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
+            domain: self.as_ptr(),
             _domain: PhantomData,
             _av: PhantomData,
             _tx_cq: PhantomData,
@@ -258,6 +264,7 @@ impl<'d> Domain<'d> {
         Ok(Ep {
             fid,
             from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
+            domain: self.as_ptr(),
             _domain: PhantomData,
             _av: PhantomData,
             _tx_cq: PhantomData,
@@ -310,6 +317,7 @@ impl<'d> Domain<'d> {
         Ok(Ep {
             fid,
             from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
+            domain: self.as_ptr(),
             _domain: PhantomData,
             _av: PhantomData,
             _tx_cq: PhantomData,
@@ -384,6 +392,7 @@ impl<'d> Domain<'d> {
                 // so this is always true here; the join re-checks
                 // it as defense-in-depth (coll.rs).
                 from_coll_info: true,
+                domain: self.as_ptr(),
                 _domain: PhantomData,
                 _av: PhantomData,
                 _tx_cq: PhantomData,
@@ -577,6 +586,11 @@ impl BindStep {
 impl Ep<'_, '_, '_, '_, '_, '_, '_> {
     pub(crate) fn as_fid_ep(&self) -> *mut fi_sys::bindings::fid_ep {
         self.fid
+    }
+
+    /// The domain this endpoint was created on (identity comparison only).
+    pub(crate) fn domain_ptr(&self) -> *const fi_sys::bindings::fid_domain {
+        self.domain
     }
 
     /// Whether this ep was built from an `FI_COLLECTIVE`-caps info
