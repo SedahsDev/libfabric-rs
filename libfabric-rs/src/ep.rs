@@ -10,6 +10,7 @@ use crate::cq::Cq;
 use crate::domain::Domain;
 use crate::eq::Eq;
 use crate::error::{check, Error};
+use crate::gate::{CloseGate, GateSet};
 use crate::info::Info;
 use crate::srx::Srx;
 use std::marker::PhantomData;
@@ -53,6 +54,11 @@ use std::marker::PhantomData;
 /// may not move or share an `Ep` across threads.
 pub struct Ep<'d, 'av, 'tx, 'rx, 'c, 'sr, 'eq> {
     fid: *mut fi_sys::bindings::fid_ep,
+    /// The close gates of the AV, CQs and counters this endpoint binds
+    /// ([`crate::gate`]), held exclusive across its `fi_close` (Drop).
+    /// The gates live inside the objects the `PhantomData` fields below
+    /// borrow, so they outlive this endpoint.
+    gates: GateSet,
     /// Whether the `fi_info` this endpoint was created from had
     /// `FI_COLLECTIVE` in its caps — the constructor's own reading of
     /// its input, kept as the DEFENSE-IN-DEPTH input of the join
@@ -100,12 +106,13 @@ impl<'d> Domain<'d> {
         // flags are the fi_ep_bind(3) completion-route bits; fi_enable
         // takes no arguments. All calls only touch libfabric state
         // through valid handles. On failure bring_up closes the ep.
-        let fid = self.ep_bring_up(
+        let (fid, gates) = self.ep_bring_up(
             info,
             &[BindStep::av(av), BindStep::cq_tx(tx), BindStep::cq_rx(rx)],
         )?;
         Ok(Ep {
             fid,
+            gates,
             from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
             domain: self.as_ptr(),
             _domain: PhantomData,
@@ -206,7 +213,7 @@ impl<'d> Domain<'d> {
         // SAFETY: as endpoint(), plus two live counter handles bound
         // with the caller's fi_ep_bind(3) counter flags (CntrBind can
         // only carry the named FI_* bind bits).
-        let fid = self.ep_bring_up(
+        let (fid, gates) = self.ep_bring_up(
             info,
             &[
                 BindStep::av(av),
@@ -218,6 +225,7 @@ impl<'d> Domain<'d> {
         )?;
         Ok(Ep {
             fid,
+            gates,
             from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
             domain: self.as_ptr(),
             _domain: PhantomData,
@@ -252,7 +260,7 @@ impl<'d> Domain<'d> {
     ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'd, 'sr, 'd>, Error> {
         // SAFETY: as endpoint(), plus the live srx handle bound with
         // flags 0 (the only bind the shared-context model defines).
-        let fid = self.ep_bring_up(
+        let (fid, gates) = self.ep_bring_up(
             info,
             &[
                 BindStep::av(av),
@@ -263,6 +271,7 @@ impl<'d> Domain<'d> {
         )?;
         Ok(Ep {
             fid,
+            gates,
             from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
             domain: self.as_ptr(),
             _domain: PhantomData,
@@ -303,7 +312,7 @@ impl<'d> Domain<'d> {
     ) -> Result<Ep<'d, 'av, 'tx, 'rx, 'c, 'sr, 'd>, Error> {
         // SAFETY: as endpoint_cntr(), plus the live srx handle bound
         // with flags 0.
-        let fid = self.ep_bring_up(
+        let (fid, gates) = self.ep_bring_up(
             info,
             &[
                 BindStep::av(av),
@@ -316,6 +325,7 @@ impl<'d> Domain<'d> {
         )?;
         Ok(Ep {
             fid,
+            gates,
             from_coll_info: info.caps() & (fi_sys::bindings::FI_COLLECTIVE as u64) != 0,
             domain: self.as_ptr(),
             _domain: PhantomData,
@@ -376,7 +386,7 @@ impl<'d> Domain<'d> {
         // SAFETY: as endpoint(), plus the live EQ handle bound with
         // flags 0 (fi_ep_bind(3) reserves no EQ bind flags; the probe
         // binds its EQ exactly this way before enabling).
-        let fid = self.ep_bring_up(
+        let (fid, gates) = self.ep_bring_up(
             info,
             &[
                 BindStep::av(av),
@@ -388,6 +398,7 @@ impl<'d> Domain<'d> {
         Ok(CollEp {
             ep: Ep {
                 fid,
+                gates,
                 // The constructor already verified the caps above,
                 // so this is always true here; the join re-checks
                 // it as defense-in-depth (coll.rs).
@@ -436,11 +447,21 @@ impl<'d> Domain<'d> {
     /// bind each resource with its fi_ep_bind(3) flags, then
     /// `fi_enable`. On any step's failure the partially-built endpoint
     /// is closed and the error returned — no handle leaks.
+    ///
+    /// The gates of the bound AV, CQs and counters ([`crate::gate`])
+    /// are held exclusive from the first `fi_ep_bind` until `fi_enable`
+    /// (or the failure-path `fi_close`) returns: `fi_ep_bind` links the
+    /// endpoint into each CQ / counter list (prov/util/src/util_ep.c:
+    /// 40-67, 102-160) before rxm's `fi_enable` opens the endpoint's
+    /// `msg_cq` (prov/rxm/src/rxm_ep.c:1571), and a gated read walking
+    /// that list in between would progress a NULL `msg_cq`
+    /// (rxm_cq.c:1813). The returned [`GateSet`] is the endpoint's, for
+    /// its close.
     fn ep_bring_up(
         &self,
         info: &Info<'_>,
         binds: &[BindStep],
-    ) -> Result<*mut fi_sys::bindings::fid_ep, Error> {
+    ) -> Result<(*mut fi_sys::bindings::fid_ep, GateSet), Error> {
         // Refuse a resource from another domain BEFORE anything is
         // created or bound (libfabric 1.22 would accept the bind: see
         // Domain::check_same_domain). The endpoint is created on
@@ -454,6 +475,8 @@ impl<'d> Domain<'d> {
             return Err(e);
         }
         let fid = self.ep_create(info)?;
+        let gates = GateSet::new(binds.iter().filter_map(|step| step.gate.clone()));
+        let held = gates.close_all();
         // SAFETY: `fid` is the live endpoint handle just created; the
         // bound fids are live (borrowed for the endpoint's whole
         // lifetime in the callers' signatures); flags are the
@@ -490,9 +513,11 @@ impl<'d> Domain<'d> {
             unsafe {
                 fi_sys::bindings::fi_shim_close(fid as *mut fi_sys::bindings::fid);
             }
+            drop(held);
             return Err(e);
         }
-        Ok(fid)
+        drop(held);
+        Ok((fid, gates))
     }
 }
 
@@ -509,6 +534,14 @@ struct BindStep {
     /// refuses a step whose domain is not the endpoint's
     /// ([`Domain::check_same_domain`]) before any `fi_ep_bind`.
     domain: Option<*const fi_sys::bindings::fid_domain>,
+    /// The close gate of a gated resource (AV, CQ, counter;
+    /// [`crate::gate`]): an [`Arc`](crate::gate::CloseGate) clone, so a
+    /// later move of the resource does not dangle it. `ep_bring_up`
+    /// holds it exclusive from the first `fi_ep_bind` to the end of
+    /// `fi_enable`, and the endpoint holds it exclusive across its
+    /// `fi_close`. `None` for the srx and the EQ (no cross-thread caller
+    /// reaches them).
+    gate: Option<CloseGate>,
 }
 
 impl BindStep {
@@ -518,6 +551,7 @@ impl BindStep {
             fid: res.as_fid(),
             flags: 0,
             domain: Some(res.domain_ptr()),
+            gate: Some(res.gate().clone()),
         }
     }
 
@@ -527,6 +561,7 @@ impl BindStep {
             fid: cq.as_fid(),
             flags: fi_sys::bindings::FI_TRANSMIT as u64,
             domain: Some(cq.domain_ptr()),
+            gate: Some(cq.gate().clone()),
         }
     }
 
@@ -536,6 +571,7 @@ impl BindStep {
             fid: cq.as_fid(),
             flags: fi_sys::bindings::FI_RECV as u64,
             domain: Some(cq.domain_ptr()),
+            gate: Some(cq.gate().clone()),
         }
     }
 
@@ -545,6 +581,7 @@ impl BindStep {
             fid: cntr.as_fid(),
             flags: bind.bits(),
             domain: Some(cntr.domain_ptr()),
+            gate: Some(cntr.gate().clone()),
         }
     }
 
@@ -565,6 +602,7 @@ impl BindStep {
             fid: res.as_fid(),
             flags: 0,
             domain: Some(res.domain_ptr()),
+            gate: None,
         }
     }
 
@@ -579,6 +617,7 @@ impl BindStep {
             fid: res.as_fid(),
             flags: 0,
             domain: None,
+            gate: None,
         }
     }
 }
@@ -791,6 +830,16 @@ impl Ep<'_, '_, '_, '_, '_, '_, '_> {
 impl Drop for Ep<'_, '_, '_, '_, '_, '_, '_> {
     fn drop(&mut self) {
         if !self.fid.is_null() {
+            // The gates are Arc clones taken from the AV/CQs/counters
+            // this Ep borrows (its PhantomData lifetimes). Holding them
+            // exclusive means no gated cross-thread call (a `Sync`
+            // handle's method, a `ProgressHandle::progress`) is inside
+            // libfabric on any of them during the close, and none starts
+            // until it returns and the endpoint is off every list
+            // (crate::gate). The Arc, not a pointer into the borrowed
+            // value, is what stays valid if that value is moved after a
+            // lifetime transmute.
+            let held = self.gates.close_all();
             // SAFETY: `self.fid` is the handle fi_endpoint returned;
             // this type keeps sole ownership and closes it exactly
             // once, here. The CONTRACT: nothing was still in flight
@@ -805,6 +854,7 @@ impl Drop for Ep<'_, '_, '_, '_, '_, '_, '_> {
                 fi_sys::bindings::fi_shim_close(self.fid as *mut fi_sys::bindings::fid);
             }
             self.fid = std::ptr::null_mut();
+            drop(held);
         }
     }
 }

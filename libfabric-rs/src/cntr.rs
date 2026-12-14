@@ -47,6 +47,7 @@
 
 use crate::domain::Domain;
 use crate::error::{check, Error};
+use crate::gate::CloseGate;
 use std::marker::PhantomData;
 
 /// Which events a counter counts (`enum fi_cntr_events`).
@@ -197,6 +198,12 @@ impl CntrAttr {
         self
     }
 
+    /// The selected wait object: [`SafeCntr::wait`](crate::safe::SafeCntr::wait)
+    /// refuses a [`CntrWait::None`] counter.
+    pub(crate) fn wait_obj(&self) -> CntrWait {
+        self.wait
+    }
+
     fn as_raw(&self) -> fi_sys::bindings::fi_cntr_attr {
         // SAFETY: fi_cntr_attr is a plain repr(C) value struct with no
         // pointers that matter here (wait_set stays NULL, flags 0 — the
@@ -231,10 +238,12 @@ impl Default for CntrAttr {
 /// associated returns `-FI_EBUSY`. Pinned `!Send + !Sync` (charter
 /// discipline, `src/threading_assert.rs`): no FI_THREAD_* promise is
 /// made about the counter's update paths, so safe code may not move or
-/// share a `Cntr` across threads. The one cross-thread use is a
+/// share a `Cntr` across threads. The cross-thread uses, both on an
+/// `FI_THREAD_SAFE` domain only, are a
 /// [`ProgressHandle`](crate::progress::ProgressHandle) that borrows the
-/// counter and only calls `fi_cntr_read`, handed out on an
-/// `FI_THREAD_SAFE` domain only.
+/// counter and only calls `fi_cntr_read`, and a
+/// [`SafeCntr`](crate::safe::SafeCntr) opened on a
+/// [`SafeDomain`](crate::safe::SafeDomain).
 pub struct Cntr<'d> {
     fid: *mut fi_sys::bindings::fid_cntr,
     /// The `fid_domain` this counter was opened on (identity only,
@@ -242,6 +251,10 @@ pub struct Cntr<'d> {
     /// counter from another domain, whose threading grant it has not
     /// checked.
     domain: *const fi_sys::bindings::fid_domain,
+    /// The close gate ([`crate::gate`]): shared by every cross-thread
+    /// call on this counter, exclusive across the bring-up and close of
+    /// each endpoint bound to it.
+    gate: CloseGate,
     _domain: PhantomData<&'d Domain<'d>>,
 }
 
@@ -272,6 +285,7 @@ impl<'d> Domain<'d> {
         Ok(Cntr {
             fid,
             domain: self.as_ptr(),
+            gate: CloseGate::new(),
             _domain: PhantomData,
         })
     }
@@ -359,6 +373,11 @@ impl Cntr<'_> {
     /// The domain this counter was opened on (identity comparison only).
     pub(crate) fn domain_ptr(&self) -> *const fi_sys::bindings::fid_domain {
         self.domain
+    }
+
+    /// This counter's close gate ([`crate::gate`]).
+    pub(crate) fn gate(&self) -> &CloseGate {
+        &self.gate
     }
 }
 

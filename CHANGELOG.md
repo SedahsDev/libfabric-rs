@@ -1,5 +1,109 @@
 # Changelog
 
+## v0.1.0-dev — #17: `SafeDomain`, a thread-safe domain for OpenSHMEM MULTIPLE
+
+### Added
+
+- **`SafeDomain`** (`src/safe.rs`): `SafeDomain::new(Domain)` wraps a
+  domain whose GRANTED threading (`Domain::threading`, the provider's
+  `fi_info` record, not the hint) is `FI_THREAD_SAFE`, and refuses every
+  other grant with `NotThreadSafe`, which hands the domain back unchanged
+  (`granted()`, `into_domain()`) so a caller can fall back to a lower
+  thread level. It opens `Send + Sync` handles: `SafeAv` (`av_open`),
+  `SafeCq` (`cq_open`), `SafeCntr` (`cntr_open`, with `progress()` = the
+  `fi_cntr_read` progress call any number of threads may make at once)
+  and `SafeEp` (`endpoint`, `endpoint_cntr_with`: getname, tagged, RMA
+  and atomic ops with the raw `Ep` CONTRACTs unchanged). `mr_reg` /
+  `mr_regattr` return a plain `Mr`. Positive `assert_impl_all!(..: Send,
+  Sync)` pins for all five sit beside the unchanged negative pins in
+  `src/threading_assert.rs`; `NotThreadSafe` is pinned `!Send + !Sync`.
+- **Soundness** (SAFETY text on the unsafe impls in `src/safe.rs`): the
+  checked SAFE grant (fi_domain(3)); the domain is taken by value, so no
+  raw object on it is alive at the wrap (`compile_fail,E0505` pin), and
+  the raw `Domain`/`Av`/`Cq`/`Cntr`/`Ep` inside the wrappers are private
+  (`compile_fail,E0616` pins), so every object a CQ or counter read can
+  progress is a `SafeEp` of the same SAFE domain; endpoint binds run the
+  existing same-domain check, so a resource of another domain, another
+  `SafeDomain` included, is `-FI_EINVAL`, and so is an `fi_info` record
+  whose threading is not SAFE. The 1.22.0 util/rxm/tcp lock
+  evidence is cited per path, including where it is NOT a util lock
+  (plain tcp's CQ `cq_lock` is `OFI_LOCK_NONE`; tcp serializes with its
+  progress `active_lock` instead).
+- **`SafeCntr::wait` refuses a `CntrWait::None` counter** with
+  `-FI_ENOSYS` before any libfabric call. fi_cntr(3) already makes that
+  wait invalid, but 1.22.0 plain tcp installs `xnet_cntr_ops` for such a
+  counter, whose comment rules out other threads waiting in parallel.
+- **Tests:** `two_threads_progress_one_counter_while_a_third_posts`
+  (`tcp;ofi_rxm`, MANUAL progress: two threads loop `SafeCntr::progress`
+  on one counter while a third posts 64 loopback `fi_write`s on the
+  shared `SafeEp`; the main thread makes no libfabric call until the
+  counter reaches 64; both progress threads return; data verified),
+  `new_refuses_a_domain_grant_and_hands_the_domain_back` (plain `tcp`
+  DOMAIN grant refused, domain still usable; SAFE grant accepted; a
+  DOMAIN `fi_info` refused on the `SafeDomain`),
+  `a_resource_of_another_safe_domain_is_refused`,
+  `wait_on_a_wait_none_counter_is_refused`, the grant decision on every
+  `Threading` value, and four `compile_fail` doctests with error codes.
+
+### Fixed (gate round 2: close and bring-up races)
+
+- **Dropping or building an endpoint while another thread reads its
+  CQ or counter was a use-after-free in safe code** (grok-4.7 gate on
+  e62a5f4). 1.22.0 rxm closes an endpoint's internal `msg_cq`
+  (`rxm_ep.c:1236-1243`) before `ofi_endpoint_close` takes it off its
+  CQs' and counters' lists (`rxm_ep.c:1267`, `util_ep.c:270-301`), and
+  `fi_ep_bind` links it (`util_ep.c:67`, `160`) before `fi_enable`
+  opens that `msg_cq` (`rxm_ep.c:1571`); the list walk of a concurrent
+  `fi_cq_read` / `fi_cntr_read` (`util_cq.c:516-529`,
+  `util_cntr.c:281-294`) then runs `rxm_ep_do_progress` on a freed or
+  NULL CQ. The `ep_list_lock` the old SAFETY text cited orders the list
+  only. New **close gates** (`src/gate.rs`): every `Av`, `Cq` and
+  `Cntr` carries a `RwLock<()>`; every `SafeAv`/`SafeCq`/`SafeCntr`
+  method and `ProgressHandle::progress` hold it shared for the libfabric
+  call; every endpoint holds the gates of the AV/CQs/counters it binds
+  exclusive across its bring-up (`fi_ep_bind`..`fi_enable`, and the
+  failure-path close) and its `fi_close`, in address order. Per object,
+  not per domain: endpoint data operations take no gate. The lock is an
+  `Arc`, not a field the endpoint points into: openshmem-rs moves the
+  bound `Av`/`Cq`/`Cntr` after a lifetime transmute (`Box::leak`), and
+  a raw pointer into the moved value deadlocked `Drop` on a garbage
+  futex.
+- **The same window in the pre-existing `Send` `ProgressHandle`** (gate
+  minor note 4): an endpoint built or dropped on the owner thread while
+  a `ProgressHandle` progresses its counter crashed the same way on
+  main. Covered by the same gates; its SAFETY point 3 no longer cites
+  `ep_list_lock`.
+- **`SafeCntr::wait` waits in slices** of at most 10 ms, each holding
+  the counter's gate, and keeps going while a slice times out before the
+  caller's timeout does, so a waiter holds up an endpoint close on that
+  counter for at most one slice.
+- **Tests (child processes, `testing::run_child`, so a SIGSEGV fails
+  the test instead of the harness):**
+  `safe_ep_drop_while_its_cq_is_read`,
+  `safe_ep_drop_while_its_cntr_progresses`,
+  `safe_ep_bring_up_while_its_cq_is_read`,
+  `progress_handle_survives_endpoint_close` (each died with SIGSEGV in
+  round 0 on 20/20 runs of e62a5f4; pass with the gates), and
+  `safe_ep_churn_while_its_av_inserts` (shm AV-insert smoke; did not
+  fail on e62a5f4, kept as the AV gate's concurrency check), plus two
+  `gate` unit tests.
+- **Bench:** `bench/src/bin/close_gate.rs`, the multi-thread A/B of the
+  gate's cost (and of a domain-wide lock's) on real `SafeCq` reads and
+  `SafeEp` posts.
+- **Docs:** the module docs say what a counter's wait object does on
+  plain tcp (anything but `FI_WAIT_NONE`/`FI_WAIT_FD` starts tcp's
+  progress thread, `xnet_cq.c:477-488`) and that `SafeCntr` keeps the
+  REQUESTED wait object; the acceptance test no longer says the writes
+  complete "only" through the progress threads (`rxm_rma.c:235-237`).
+
+### Changed (docs)
+
+- `Domain`, `Cntr`, `progress` module, crate threading section,
+  `threading_assert.rs` and README no longer say a per-model wrapper is
+  future work or that `ProgressHandle` is the crate's one `Send` type.
+  `ProgressHandle` stays `Send`, not `Sync`; its `progress` now also
+  holds the counter's close gate (Fixed, above).
+
 ## v0.1.0-dev — #14: same-domain check on `Mr::bind_ep`, ProgressHandle SAFETY wording for tcp
 
 ### Fixed

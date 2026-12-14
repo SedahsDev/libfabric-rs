@@ -24,12 +24,13 @@ use std::marker::PhantomData;
 /// single-threaded), and even `FI_THREAD_SAFE` only makes *libfabric's*
 /// internals concurrent — it is not a promise this wrapper makes about
 /// your protocol, so safe code must not move or share a `Domain` across
-/// threads. A per-model wrapper (the `MtWorker` pattern from ucx-rs) is
-/// future work and will state its own audited promise. The one thing
-/// that may cross threads is a [`ProgressHandle`](crate::progress::ProgressHandle)
-/// ([`Domain::progress_handle`]): read-only counter progress, handed out
-/// only when the recorded grant ([`Domain::threading`]) is
-/// `FI_THREAD_SAFE`.
+/// threads as a raw `Domain`. Two wrappers cross threads, each with its
+/// own audited promise and each only when the recorded grant
+/// ([`Domain::threading`]) is `FI_THREAD_SAFE`: a
+/// [`ProgressHandle`](crate::progress::ProgressHandle)
+/// ([`Domain::progress_handle`], read-only counter progress), and a
+/// [`SafeDomain`](crate::safe::SafeDomain), which takes the domain by
+/// value and opens `Send + Sync` AV/CQ/counter/endpoint handles on it.
 pub struct Domain<'f> {
     fid: *mut fi_sys::bindings::fid_domain,
     /// The mr_mode of the `fi_info` this domain was opened from, read
