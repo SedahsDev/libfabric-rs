@@ -75,6 +75,36 @@
 //!   (`xnet_cq.c:422-426`). With the wait refused, what is left of
 //!   those ops is `ofi_atomic` updates that skip the wait-object signal
 //!   and reads that run the locked progress (`xnet_cq.c:333-389`).
+//! - **On plain tcp a counter's wait object can start a provider
+//!   thread.** `xnet_cntr_open` adds the progress fd to an
+//!   `FI_WAIT_FD` counter's wait set, but for any other wait object
+//!   except `FI_WAIT_NONE` (a [`CntrWait::Yield`] counter, or `FD`
+//!   without epoll) it calls `xnet_start_progress`
+//!   (`xnet_cq.c:477-488`): tcp's own progress thread then runs for the
+//!   domain, and data moves without any application call. An rxm
+//!   counter starts none itself, but in rxm's passthru mode it opens a
+//!   tcp counter with the same attributes (`rxm_domain.c:292-298`).
+//!
+//! # Endpoint bring-up and close
+//!
+//! A [`SafeEp`] can be built and dropped on any thread while other
+//! threads keep calling the AV, CQs and counters it binds. libfabric
+//! 1.22.0 does not order that itself (rxm frees an endpoint's internal
+//! CQ before taking it off its CQs' and counters' lists, and links it
+//! into them before that CQ exists; `src/gate.rs` has the source
+//! lines), so this crate does: every [`SafeAv`], [`SafeCq`] and
+//! [`SafeCntr`] method holds that object's close gate shared for its
+//! libfabric call, and an endpoint's bring-up and close hold the gates
+//! of everything it binds exclusive. Consequences:
+//!
+//! - Calls on one CQ or counter stay concurrent with each other. The
+//!   gate is per object, not per domain: threads on different CQs never
+//!   share one, and the endpoint data operations ([`SafeEp::write`] and
+//!   friends) take none.
+//! - Building or dropping an endpoint waits for the calls in flight on
+//!   its AV, CQs and counters to return, and new calls there wait for
+//!   it. [`SafeCntr::wait`] waits in slices of at most 10 ms, so a
+//!   waiter holds up a close for one slice, not for its whole timeout.
 //!
 //! # Lifetimes
 //!
@@ -412,16 +442,19 @@ pub struct SafeAv<'d> {
 impl SafeAv<'_> {
     /// [`Av::insert`] (`fi_av_insert`, one address).
     pub fn insert(&self, addr: &[u8]) -> Result<FiAddr, Error> {
+        let _shared = self.av.gate().enter();
         self.av.insert(addr)
     }
 
     /// [`Av::lookup`] (`fi_av_lookup`).
     pub fn lookup(&self, addr: FiAddr) -> Result<Vec<u8>, Error> {
+        let _shared = self.av.gate().enter();
         self.av.lookup(addr)
     }
 
     /// [`Av::straddr`] (`fi_av_straddr`).
     pub fn straddr(&self, addr: &[u8]) -> Result<String, Error> {
+        let _shared = self.av.gate().enter();
         self.av.straddr(addr)
     }
 }
@@ -440,11 +473,13 @@ impl SafeCq<'_> {
     /// not opened with [`CqFormat::Tagged`](crate::cq::CqFormat::Tagged),
     /// as the raw call does.
     pub fn read_tagged(&self) -> Result<Option<TaggedEntry>, Error> {
+        let _shared = self.cq.gate().enter();
         self.cq.read_tagged()
     }
 
     /// [`Cq::readerr`] (`fi_cq_readerr`, polling).
     pub fn readerr(&self) -> Result<CqErrEntry, Error> {
+        let _shared = self.cq.gate().enter();
         self.cq.readerr()
     }
 }
@@ -456,10 +491,22 @@ impl SafeCq<'_> {
 /// without a [`ProgressHandle`](crate::progress::ProgressHandle).
 pub struct SafeCntr<'d> {
     cntr: Cntr<'d>,
-    /// The wait object it was opened with: [`SafeCntr::wait`] refuses a
-    /// [`CntrWait::None`] counter before calling libfabric.
+    /// The wait object REQUESTED at [`SafeDomain::cntr_open`]:
+    /// [`SafeCntr::wait`] refuses a [`CntrWait::None`] counter before
+    /// calling libfabric. It is not re-read from the provider: a
+    /// provider that rewrites its C copy of the attribute (1.22.0 shm
+    /// turns `FI_WAIT_UNSPEC` into `FI_WAIT_YIELD`,
+    /// prov/shm/src/smr_cntr.c:42-43) is not visible here. On the
+    /// audited providers the request decides the dangerous install:
+    /// plain tcp installs its no-parallel-waiter ops only for an
+    /// explicit `FI_WAIT_NONE` (prov/tcp/src/xnet_cq.c:477-478).
     wait: CntrWait,
 }
+
+/// The longest single `fi_cntr_wait` [`SafeCntr::wait`] makes while
+/// holding the counter's close gate: an endpoint close on that counter
+/// waits at most this long (plus the call in flight) for a waiter.
+const WAIT_SLICE_MS: u64 = 10;
 
 impl SafeCntr<'_> {
     /// Drive provider progress by reading the counter (`fi_cntr_read`)
@@ -470,22 +517,27 @@ impl SafeCntr<'_> {
     /// plain tcp it runs the progress engine of this counter's own
     /// domain (`xnet_cntr_read`, `prov/tcp/src/xnet_cq.c:333-340`).
     pub fn progress(&self) -> u64 {
+        let _shared = self.cntr.gate().enter();
         self.cntr.read()
     }
 
     /// [`Cntr::read`] (`fi_cntr_read`): the current value, after a
     /// progress round (see [`SafeCntr::progress`]).
     pub fn read(&self) -> u64 {
+        let _shared = self.cntr.gate().enter();
         self.cntr.read()
     }
 
-    /// [`Cntr::readerr`] (`fi_cntr_readerr`).
+    /// [`Cntr::readerr`] (`fi_cntr_readerr`). Also a progress round on
+    /// util counters (`ofi_cntr_readerr`, util_cntr.c:82-90).
     pub fn readerr(&self) -> u64 {
+        let _shared = self.cntr.gate().enter();
         self.cntr.readerr()
     }
 
     /// [`Cntr::add`] (`fi_cntr_add`).
     pub fn add(&self, value: u64) -> Result<(), Error> {
+        let _shared = self.cntr.gate().enter();
         self.cntr.add(value)
     }
 
@@ -493,23 +545,56 @@ impl SafeCntr<'_> {
     /// call holds, and across threads it is sharper: a `set` racing
     /// completions or another thread's `add` can lose them.
     pub fn set(&self, value: u64) -> Result<(), Error> {
+        let _shared = self.cntr.gate().enter();
         self.cntr.set(value)
     }
 
     /// [`Cntr::wait`] (`fi_cntr_wait`): block until the value reaches
-    /// `threshold` or `timeout_ms` elapses. Holds no lock across the
-    /// wait on the audited providers, so other threads keep using the
-    /// counter and its endpoints (module docs).
+    /// `threshold` or `timeout_ms` elapses (negative: no timeout).
+    /// Holds no libfabric lock across the wait on the audited providers,
+    /// so other threads keep using the counter and its endpoints
+    /// (module docs).
+    ///
+    /// The wait is made of `fi_cntr_wait` calls of at most 10 ms, each
+    /// holding the counter's close gate, and it continues while a slice
+    /// times out before `timeout_ms` does. So an endpoint close or
+    /// bring-up on this counter waits at most one slice for a waiter,
+    /// instead of the whole timeout.
     ///
     /// A counter opened with [`CntrWait::None`] is refused with
     /// `-FI_ENOSYS` before any libfabric call: fi_cntr(3) makes that
     /// wait invalid, and 1.22.0 plain tcp's ops table for such a counter
     /// assumes no thread waits in parallel (module docs).
     pub fn wait(&self, threshold: u64, timeout_ms: i32) -> Result<(), Error> {
+        use std::time::{Duration, Instant};
         if self.wait == CntrWait::None {
             return Err(Error(-(fi_sys::bindings::FI_ENOSYS as i32)));
         }
-        self.cntr.wait(threshold, timeout_ms)
+        let etimedout = -(fi_sys::bindings::FI_ETIMEDOUT as i32);
+        let deadline = u64::try_from(timeout_ms)
+            .ok()
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        loop {
+            let slice = match deadline {
+                None => WAIT_SLICE_MS,
+                Some(d) => {
+                    let left = d.saturating_duration_since(Instant::now()).as_micros();
+                    // Round up, so a sub-millisecond remainder still waits.
+                    u64::try_from(left.div_ceil(1000))
+                        .unwrap_or(WAIT_SLICE_MS)
+                        .min(WAIT_SLICE_MS)
+                }
+            };
+            let result = {
+                let _shared = self.cntr.gate().enter();
+                // `slice` <= WAIT_SLICE_MS, so the cast is lossless.
+                self.cntr.wait(threshold, slice as i32)
+            };
+            match result {
+                Err(e) if e.0 == etimedout && deadline.map_or(true, |d| Instant::now() < d) => {}
+                other => return other,
+            }
+        }
     }
 }
 
@@ -708,7 +793,7 @@ impl SafeEp<'_, '_> {
     }
 }
 
-// SAFETY (all ten impls below): the Send + Sync promise rests on three
+// SAFETY (all ten impls below): the Send + Sync promise rests on four
 // facts, each enforced by this crate, plus the provider's own promise.
 //
 // 1. A CHECKED FI_THREAD_SAFE grant. `SafeDomain::new` is the only
@@ -784,20 +869,51 @@ impl SafeEp<'_, '_> {
 //    lock `ofi_domain_init` takes when another domain opens on the
 //    same fabric (util_domain.c:156-158).
 // 3. No Rust-side state can race. The wrapped `Domain`, `Av`, `Cq`,
-//    `Cntr` and `Ep` hold only their fid and values written once at
+//    `Cntr` and `Ep` hold their fid and values written once at
 //    construction (domain identity, grant, format, the collective-caps
-//    bit); every method takes `&self` and only passes them to
-//    libfabric. `SafeCntr::wait` is a plain field read. Lifetimes are
-//    the raw types' borrows: an `Ep` cannot outlive its AV/CQs/
-//    counters, a handle cannot outlive its `SafeDomain`, so no fid is
-//    used after its close. A `SafeEp` dropped on one thread while
-//    another reads its CQ is the close-vs-progress case util handles
-//    with the same `ep_list_lock` the progress walk holds
-//    (util_ep.c:270-300, util_cq.c:516-525). The raw `Ep` holds
-//    `PhantomData<&Av>` etc., which alone would make `SafeEp` !Send;
-//    those referents are the private inner objects of `Sync` safe
-//    handles (the `'r` borrow), so sending the borrow is sending a
-//    `&SafeAv`/`&SafeCq`/`&SafeCntr`, which is `Send`.
+//    bit, an endpoint's set of gate `Arc`s); every method takes
+//    `&self` and only passes them to libfabric. The one piece of shared
+//    Rust state is each AV/CQ/counter's close gate, an
+//    `Arc<RwLock<()>>` (point 4): the endpoint stores clones, so a move
+//    of the object (including after a lifetime transmute) does not
+//    dangle the lock. `SafeCntr::wait` reads a plain
+//    field. Lifetimes are the raw types' borrows: an `Ep` cannot
+//    outlive its AV/CQs/counters, a handle cannot outlive its
+//    `SafeDomain`, so no fid is used after its close. The raw `Ep`
+//    holds `PhantomData<&Av>` etc. and `Arc` clones of its bound
+//    objects' gates (the `Arc` is `Send + Sync`; the fid pointer is
+//    this endpoint's own handle). Those borrows are of the private
+//    inner objects of `Sync` safe handles (the `'r` borrow), so sending
+//    the borrow is sending a `&SafeAv`/`&SafeCq`/`&SafeCntr`, which is
+//    `Send`.
+// 4. No call is inside libfabric on an object while an endpoint on its
+//    list is half-built or being closed. libfabric 1.22.0 does NOT
+//    order this itself: the `ep_list_lock` a CQ or counter progress
+//    walk holds (util_cq.c:516-529, util_cntr.c:281-294) only orders
+//    the list, not the listed endpoint's state. rxm closes an
+//    endpoint's `msg_cq` (rxm_ep.c:1236-1243) before
+//    `ofi_endpoint_close` unlinks it (rxm_ep.c:1267, util_ep.c:270-301),
+//    and `fi_ep_bind` links it (util_ep.c:67, 160) before `fi_enable`
+//    opens that `msg_cq` (rxm_ep.c:1571), so a concurrent walk runs
+//    `rxm_ep_do_progress` on a freed or NULL `msg_cq` (rxm_cq.c:1813;
+//    reproduced as SIGSEGVs, `safe::tests::safe_ep_*`). shm frees its
+//    srx before the unlink (smr_ep.c:847-855) and walks the AV's list
+//    with no lock held on insert (smr_av.c:94, 130-137). The crate
+//    orders it instead, with the close gates (src/gate.rs): every
+//    `SafeAv`/`SafeCq`/`SafeCntr` method holds its object's gate shared
+//    across its libfabric call; `ep_bring_up` holds the gates of every
+//    bound AV/CQ/counter exclusive from the first `fi_ep_bind` to the
+//    end of `fi_enable` (or the failure-path close), and `Ep`'s Drop
+//    holds them exclusive across `fi_close`. Calls that take no gate do
+//    not reach another endpoint through these lists: a `SafeEp`'s own
+//    methods borrow it, so it cannot drop under them, and on rxm they
+//    progress only that endpoint (rxm_rma.c:235-237). The domain-wide
+//    progress engines of plain tcp and of the tcp msg domain under rxm
+//    reach other endpoints only under the provider's own progress lock,
+//    which those endpoints' close paths take (src/gate.rs, "The other
+//    close paths"). AV/CQ/counter/domain closes follow every bound
+//    endpoint and every borrow; MRs leave the key map under the
+//    key-check lock before they are freed (src/gate.rs).
 //
 // Buffers named by the unsafe data operations are the caller's
 // CONTRACT, unchanged (module docs: the happens-before rule when
@@ -932,9 +1048,14 @@ mod tests {
     /// The acceptance test of #17: on a SAFE `tcp;ofi_rxm` domain, two
     /// threads call `progress` on the SAME handed-out counter
     /// concurrently, with no crate lock, while a third thread posts
-    /// loopback writes on the shared endpoint. The writes complete only
-    /// through that progress (the posting thread never reads a CQ or the
-    /// counter), and both progress threads return. Bounded: 20 s.
+    /// loopback writes on the shared endpoint. The posting thread never
+    /// reads a CQ or the counter, and the main thread makes no
+    /// libfabric call, so the counter reaches N through the progress
+    /// threads' reads plus whatever progress rxm runs inside a post
+    /// itself (an `-FI_EAGAIN` post calls `rxm_ep_do_progress`,
+    /// prov/rxm/src/rxm_rma.c:235-237: not "only" the progress
+    /// threads). Both progress threads must run and return. Bounded:
+    /// 20 s.
     #[test]
     fn two_threads_progress_one_counter_while_a_third_posts() {
         const N: u64 = 64;
@@ -1052,6 +1173,270 @@ mod tests {
             assert_eq!(got, *want, "cell {i}");
         }
         drop(mr);
+    }
+
+    /// What the racing thread of a close/bring-up race body calls in a
+    /// loop on the handles the endpoint is bound to.
+    #[derive(Clone, Copy)]
+    enum Racer {
+        /// `SafeCq::read_tagged` on the endpoint's TX CQ.
+        CqRead,
+        /// `SafeCntr::progress` on the endpoint's TX counter.
+        CntrProgress,
+    }
+
+    /// Rounds per child. On e62a5f4 (no close gate) each of the drop and
+    /// bring-up children died with SIGSEGV in round 0, 20 runs out of
+    /// 20 (PR #18 "Gate round 2"); with the gate a 200-round child takes
+    /// about 6 s.
+    const RACE_ROUNDS: usize = 200;
+
+    /// Child body: on a SAFE `tcp;ofi_rxm` domain, one thread loops
+    /// `racer` on the CQ / counter a `SafeEp` is bound to while the
+    /// main thread DROPS that endpoint. Without a close gate, rxm
+    /// closes the endpoint's `msg_cq` (prov/rxm/src/rxm_ep.c:1236-1243)
+    /// before `ofi_endpoint_close` unlinks it from the CQ's / counter's
+    /// `ep_list` (rxm_ep.c:1267, prov/util/src/util_ep.c:270-301), while
+    /// `ofi_cq_progress` / `ofi_cntr_progress` call `rxm_ep_progress` on
+    /// every listed endpoint (util_cq.c:516-529, util_cntr.c:281-294):
+    /// a use-after-free of `msg_cq` in `rxm_ep_do_progress`
+    /// (rxm_cq.c:1813).
+    fn ep_drop_race_body(racer: Racer) {
+        if !crate::testing::in_race_child() {
+            eprintln!("race body: run only as a child (testing::run_child)");
+            return;
+        }
+        let list = rxm_rma_list();
+        let info = list.first();
+        let fabric = Fabric::new(&info).expect("fi_fabric");
+        let safe = SafeDomain::new(Domain::new(&fabric, &info).expect("fi_domain"))
+            .expect("tcp;ofi_rxm grants FI_THREAD_SAFE (1.22.0)");
+        let av = safe.av_open(&AvAttr::new()).expect("av");
+        let tx = safe.cq_open(&CqAttr::new(CqFormat::Tagged)).expect("tx cq");
+        let rx = safe.cq_open(&CqAttr::new(CqFormat::Tagged)).expect("rx cq");
+        let tx_cntr = safe.cntr_open(&CntrAttr::new()).expect("tx cntr");
+        let rx_cntr = safe.cntr_open(&CntrAttr::new()).expect("rx cntr");
+        for round in 0..RACE_ROUNDS {
+            let ep = safe
+                .endpoint_cntr_with(
+                    &info,
+                    &av,
+                    &tx,
+                    &rx,
+                    &tx_cntr,
+                    CntrBind::SEND | CntrBind::WRITE | CntrBind::READ,
+                    &rx_cntr,
+                    CntrBind::RECV,
+                )
+                .expect("SAFE endpoint");
+            let stop = AtomicBool::new(false);
+            let calls = AtomicU64::new(0);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Acquire) {
+                        match racer {
+                            Racer::CqRead => {
+                                let _ = tx.read_tagged();
+                            }
+                            Racer::CntrProgress => {
+                                let _ = tx_cntr.progress();
+                            }
+                        }
+                        calls.fetch_add(1, Ordering::Release);
+                    }
+                });
+                // Let the racer get going, then close under it.
+                while calls.load(Ordering::Acquire) < 4 {
+                    std::hint::spin_loop();
+                }
+                drop(ep);
+                stop.store(true, Ordering::Release);
+            });
+            if round % 50 == 0 {
+                eprintln!(
+                    "round {round}: {} racing calls",
+                    calls.load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
+
+    /// Child body: one thread loops `SafeCq::read_tagged` on a CQ while
+    /// the main thread BUILDS an endpoint bound to it. Without a gate,
+    /// `fi_ep_bind` links the rxm endpoint into the CQ's `ep_list`
+    /// (util_ep.c:67) before `fi_enable` opens its `msg_cq`
+    /// (rxm_ep.c:1571), so a concurrent `ofi_cq_progress` runs
+    /// `rxm_ep_do_progress` on an endpoint whose `msg_cq` is still
+    /// NULL (rxm_cq.c:1813). The endpoint is dropped after the racer
+    /// stops, so only the bring-up races.
+    fn ep_bring_up_race_body() {
+        if !crate::testing::in_race_child() {
+            eprintln!("race body: run only as a child (testing::run_child)");
+            return;
+        }
+        let list = rxm_rma_list();
+        let info = list.first();
+        let fabric = Fabric::new(&info).expect("fi_fabric");
+        let safe = SafeDomain::new(Domain::new(&fabric, &info).expect("fi_domain"))
+            .expect("tcp;ofi_rxm grants FI_THREAD_SAFE (1.22.0)");
+        let av = safe.av_open(&AvAttr::new()).expect("av");
+        let tx = safe.cq_open(&CqAttr::new(CqFormat::Tagged)).expect("tx cq");
+        let rx = safe.cq_open(&CqAttr::new(CqFormat::Tagged)).expect("rx cq");
+        for round in 0..RACE_ROUNDS {
+            let stop = AtomicBool::new(false);
+            let calls = AtomicU64::new(0);
+            let ep = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Acquire) {
+                        let _ = tx.read_tagged();
+                        calls.fetch_add(1, Ordering::Release);
+                    }
+                });
+                while calls.load(Ordering::Acquire) < 4 {
+                    std::hint::spin_loop();
+                }
+                let ep = safe.endpoint(&info, &av, &tx, &rx).expect("SAFE endpoint");
+                stop.store(true, Ordering::Release);
+                ep
+            });
+            drop(ep);
+            if round % 50 == 0 {
+                eprintln!(
+                    "round {round}: {} racing calls",
+                    calls.load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "child process of safe_ep_drop_while_its_cq_is_read"]
+    fn race_child_ep_drop_vs_cq_read() {
+        ep_drop_race_body(Racer::CqRead);
+    }
+
+    #[test]
+    #[ignore = "child process of safe_ep_drop_while_its_cntr_progresses"]
+    fn race_child_ep_drop_vs_cntr_progress() {
+        ep_drop_race_body(Racer::CntrProgress);
+    }
+
+    #[test]
+    #[ignore = "child process of safe_ep_bring_up_while_its_cq_is_read"]
+    fn race_child_ep_bring_up_vs_cq_read() {
+        ep_bring_up_race_body();
+    }
+
+    /// Child body: on a SAFE `shm` domain, one thread loops
+    /// `SafeAv::insert` on the AV an endpoint is bound to while the main
+    /// thread builds and drops that endpoint. 1.22.0 `smr_av_insert`
+    /// walks the AV's `ep_list` with no lock held and calls into each
+    /// endpoint's region and srx (prov/shm/src/smr_av.c:94, 130-137),
+    /// while `fi_ep_bind` links (util_ep.c:95-97) and `smr_ep_close`
+    /// frees the srx (smr_ep.c:847-853) before `ofi_endpoint_close`
+    /// unlinks (smr_ep.c:855, util_ep.c:297-300).
+    ///
+    /// NOT a red test: it passed 20/20 on e62a5f4 (and 5/5 with
+    /// `MALLOC_PERTURB_=165`); the freed srx is not unmapped, so a hit
+    /// is silent. It is kept as the concurrency smoke of the AV gate
+    /// (shared inserts against exclusive bring-up and close, no
+    /// deadlock); the AV gate itself rests on the source reading above.
+    #[test]
+    #[ignore = "child process of safe_ep_churn_while_its_av_inserts"]
+    fn race_child_ep_churn_vs_av_insert() {
+        if !crate::testing::in_race_child() {
+            eprintln!("race body: run only as a child (testing::run_child)");
+            return;
+        }
+        let list = FabricInfo::get_with_hints(
+            &Hints::new()
+                .caps(tagged_caps())
+                .ep_type(fi_sys::bindings::fi_ep_type::FI_EP_RDM)
+                .provider("shm")
+                .threading(Threading::Safe),
+        )
+        .expect("shm fi_getinfo");
+        let info = list.first();
+        let fabric = Fabric::new(&info).expect("fi_fabric");
+        let safe = SafeDomain::new(Domain::new(&fabric, &info).expect("fi_domain"))
+            .expect("shm grants FI_THREAD_SAFE (1.22.0)");
+        let av = safe.av_open(&AvAttr::new()).expect("av");
+        let cq = safe.cq_open(&CqAttr::new(CqFormat::Tagged)).expect("cq");
+        // A long-lived peer whose name the racer inserts over and over.
+        let peer = safe.endpoint(&info, &av, &cq, &cq).expect("peer endpoint");
+        let name = peer.getname().expect("fi_getname");
+        for round in 0..RACE_ROUNDS {
+            let stop = AtomicBool::new(false);
+            let calls = AtomicU64::new(0);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Acquire) {
+                        let _ = av.insert(&name);
+                        calls.fetch_add(1, Ordering::Release);
+                    }
+                });
+                while calls.load(Ordering::Acquire) < 4 {
+                    std::hint::spin_loop();
+                }
+                let ep = safe.endpoint(&info, &av, &cq, &cq).expect("SAFE endpoint");
+                drop(ep);
+                stop.store(true, Ordering::Release);
+            });
+            if round % 50 == 0 {
+                eprintln!(
+                    "round {round}: {} racing calls",
+                    calls.load(Ordering::Relaxed)
+                );
+            }
+        }
+        drop(peer);
+    }
+
+    /// The AV path of the close gate: building and dropping a `SafeEp`
+    /// while another thread inserts into its AV (shm walks the AV's
+    /// endpoint list on insert).
+    #[test]
+    fn safe_ep_churn_while_its_av_inserts() {
+        crate::testing::run_child(
+            "safe::tests::race_child_ep_churn_vs_av_insert",
+            Duration::from_secs(120),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// The gate round 2 blocker (grok-4.7 on e62a5f4): dropping a
+    /// `SafeEp` while another thread is inside `SafeCq::read_tagged` on
+    /// its CQ must not be a use-after-free. Run in a child process so a
+    /// SIGSEGV is a test failure.
+    #[test]
+    fn safe_ep_drop_while_its_cq_is_read() {
+        crate::testing::run_child(
+            "safe::tests::race_child_ep_drop_vs_cq_read",
+            Duration::from_secs(120),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// The same close race through `SafeCntr::progress`
+    /// (`ofi_cntr_progress`, util_cntr.c:281-294).
+    #[test]
+    fn safe_ep_drop_while_its_cntr_progresses() {
+        crate::testing::run_child(
+            "safe::tests::race_child_ep_drop_vs_cntr_progress",
+            Duration::from_secs(120),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// The bring-up half: building a `SafeEp` on a CQ another thread is
+    /// reading must not progress the half-built endpoint.
+    #[test]
+    fn safe_ep_bring_up_while_its_cq_is_read() {
+        crate::testing::run_child(
+            "safe::tests::race_child_ep_bring_up_vs_cq_read",
+            Duration::from_secs(120),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// A resource of ANOTHER SafeDomain (both SAFE, one fabric) is
