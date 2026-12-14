@@ -1,5 +1,57 @@
 # Changelog
 
+## v0.1.0-dev — #17: `SafeDomain`, a thread-safe domain for OpenSHMEM MULTIPLE
+
+### Added
+
+- **`SafeDomain`** (`src/safe.rs`): `SafeDomain::new(Domain)` wraps a
+  domain whose GRANTED threading (`Domain::threading`, the provider's
+  `fi_info` record, not the hint) is `FI_THREAD_SAFE`, and refuses every
+  other grant with `NotThreadSafe`, which hands the domain back unchanged
+  (`granted()`, `into_domain()`) so a caller can fall back to a lower
+  thread level. It opens `Send + Sync` handles: `SafeAv` (`av_open`),
+  `SafeCq` (`cq_open`), `SafeCntr` (`cntr_open`, with `progress()` = the
+  `fi_cntr_read` progress call any number of threads may make at once)
+  and `SafeEp` (`endpoint`, `endpoint_cntr_with`: getname, tagged, RMA
+  and atomic ops with the raw `Ep` CONTRACTs unchanged). `mr_reg` /
+  `mr_regattr` return a plain `Mr`. Positive `assert_impl_all!(..: Send,
+  Sync)` pins for all five sit beside the unchanged negative pins in
+  `src/threading_assert.rs`; `NotThreadSafe` is pinned `!Send + !Sync`.
+- **Soundness** (SAFETY text on the unsafe impls in `src/safe.rs`): the
+  checked SAFE grant (fi_domain(3)); the domain is taken by value, so no
+  raw object on it is alive at the wrap (`compile_fail,E0505` pin), and
+  the raw `Domain`/`Av`/`Cq`/`Cntr`/`Ep` inside the wrappers are private
+  (`compile_fail,E0616` pins), so every object a CQ or counter read can
+  progress is a `SafeEp` of the same SAFE domain; endpoint binds run the
+  existing same-domain check, so a resource of another domain, another
+  `SafeDomain` included, is `-FI_EINVAL`, and so is an `fi_info` record
+  whose threading is not SAFE. The 1.22.0 util/rxm/tcp lock
+  evidence is cited per path, including where it is NOT a util lock
+  (plain tcp's CQ `cq_lock` is `OFI_LOCK_NONE`; tcp serializes with its
+  progress `active_lock` instead).
+- **`SafeCntr::wait` refuses a `CntrWait::None` counter** with
+  `-FI_ENOSYS` before any libfabric call. fi_cntr(3) already makes that
+  wait invalid, but 1.22.0 plain tcp installs `xnet_cntr_ops` for such a
+  counter, whose comment rules out other threads waiting in parallel.
+- **Tests:** `two_threads_progress_one_counter_while_a_third_posts`
+  (`tcp;ofi_rxm`, MANUAL progress: two threads loop `SafeCntr::progress`
+  on one counter while a third posts 64 loopback `fi_write`s on the
+  shared `SafeEp`; the main thread makes no libfabric call until the
+  counter reaches 64; both progress threads return; data verified),
+  `new_refuses_a_domain_grant_and_hands_the_domain_back` (plain `tcp`
+  DOMAIN grant refused, domain still usable; SAFE grant accepted; a
+  DOMAIN `fi_info` refused on the `SafeDomain`),
+  `a_resource_of_another_safe_domain_is_refused`,
+  `wait_on_a_wait_none_counter_is_refused`, the grant decision on every
+  `Threading` value, and four `compile_fail` doctests with error codes.
+
+### Changed (docs)
+
+- `Domain`, `Cntr`, `progress` module, crate threading section,
+  `threading_assert.rs` and README no longer say a per-model wrapper is
+  future work or that `ProgressHandle` is the crate's one `Send` type.
+  `ProgressHandle` itself is unchanged (`Send`, not `Sync`).
+
 ## v0.1.0-dev — #14: same-domain check on `Mr::bind_ep`, ProgressHandle SAFETY wording for tcp
 
 ### Fixed

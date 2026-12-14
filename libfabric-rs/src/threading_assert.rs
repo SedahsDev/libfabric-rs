@@ -9,9 +9,10 @@
 //! properties a raw wrapper can vouch for — the same lesson as ucx-rs
 //! #235/#48. The negative matrix below is a unit test; the compile_fail
 //! doctests in `src/lib.rs` are the same pins executable from the docs.
-//! When a justified wrapper arrives (e.g. an FI_THREAD_SAFE-domain
-//! handle, the `MtWorker` pattern), it gets a positive `assert_impl_all`
-//! entry HERE together with the SAFETY docs that state why.
+//! A justified wrapper gets a positive `assert_impl_all` entry HERE
+//! together with the SAFETY docs that state why: `ProgressHandle`
+//! (#11, `src/progress.rs`) and the `SafeDomain` family (#17,
+//! `src/safe.rs`, the FI_THREAD_SAFE-domain handle).
 
 #[cfg(test)]
 mod asserts {
@@ -86,13 +87,25 @@ mod asserts {
     // #11: the fi_getinfo hints own an allocinfo'd fi_info (raw
     // pointer): pinned like every handle.
     assert_not_impl_any!(crate::hints::Hints: Send, Sync);
-    // The ONE justified Send handle: ProgressHandle moves to a progress
-    // thread, justified by the FI_THREAD_SAFE grant that
-    // Domain::progress_handle checks at runtime (SAFETY text on the
-    // unsafe impl in src/progress.rs). Not Sync: no caller needs one
-    // handle shared by several threads, so that is not promised.
+    // ProgressHandle moves to a progress thread, justified by the
+    // FI_THREAD_SAFE grant that Domain::progress_handle checks at
+    // runtime (SAFETY text on the unsafe impl in src/progress.rs). Not
+    // Sync: no caller needs one handle shared by several threads, so
+    // that is not promised.
     assert_impl_all!(crate::progress::ProgressHandle<'static>: Send);
     assert_not_impl_any!(crate::progress::ProgressHandle<'static>: Sync);
+    // #17: the SafeDomain family is Send + Sync, justified by the
+    // FI_THREAD_SAFE grant SafeDomain::new checks at runtime, the
+    // same-domain bind check, and the private raw inner handles (SAFETY
+    // text on the unsafe impls in src/safe.rs). The raw pins above
+    // (Domain, Av, Cq, Cntr, Ep) do not move. The refusal carries a raw
+    // Domain and stays pinned like one.
+    assert_impl_all!(crate::safe::SafeDomain<'static>: Send, Sync);
+    assert_impl_all!(crate::safe::SafeAv<'static>: Send, Sync);
+    assert_impl_all!(crate::safe::SafeCq<'static>: Send, Sync);
+    assert_impl_all!(crate::safe::SafeCntr<'static>: Send, Sync);
+    assert_impl_all!(crate::safe::SafeEp<'static, 'static>: Send, Sync);
+    assert_not_impl_any!(crate::safe::NotThreadSafe<'static>: Send, Sync);
     // The plain values are thread-safe by construction.
     assert_impl_all!(crate::hints::Threading: Send, Sync);
     assert_impl_all!(crate::hints::Progress: Send, Sync);

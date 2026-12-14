@@ -197,6 +197,12 @@ impl CntrAttr {
         self
     }
 
+    /// The selected wait object: [`SafeCntr::wait`](crate::safe::SafeCntr::wait)
+    /// refuses a [`CntrWait::None`] counter.
+    pub(crate) fn wait_obj(&self) -> CntrWait {
+        self.wait
+    }
+
     fn as_raw(&self) -> fi_sys::bindings::fi_cntr_attr {
         // SAFETY: fi_cntr_attr is a plain repr(C) value struct with no
         // pointers that matter here (wait_set stays NULL, flags 0 — the
@@ -231,10 +237,12 @@ impl Default for CntrAttr {
 /// associated returns `-FI_EBUSY`. Pinned `!Send + !Sync` (charter
 /// discipline, `src/threading_assert.rs`): no FI_THREAD_* promise is
 /// made about the counter's update paths, so safe code may not move or
-/// share a `Cntr` across threads. The one cross-thread use is a
+/// share a `Cntr` across threads. The cross-thread uses, both on an
+/// `FI_THREAD_SAFE` domain only, are a
 /// [`ProgressHandle`](crate::progress::ProgressHandle) that borrows the
-/// counter and only calls `fi_cntr_read`, handed out on an
-/// `FI_THREAD_SAFE` domain only.
+/// counter and only calls `fi_cntr_read`, and a
+/// [`SafeCntr`](crate::safe::SafeCntr) opened on a
+/// [`SafeDomain`](crate::safe::SafeDomain).
 pub struct Cntr<'d> {
     fid: *mut fi_sys::bindings::fid_cntr,
     /// The `fid_domain` this counter was opened on (identity only,
