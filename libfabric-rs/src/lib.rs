@@ -56,18 +56,25 @@
 //! `!Sync`** by construction (raw pointers) and by test
 //! (the `src/threading_assert.rs` matrix + compile_fail doctests below): a
 //! consumer whose threading model genuinely permits transfer asserts
-//! that at its own audited boundary, not through safe code here. When
-//! per-model wrappers arrive (the `FI_THREAD_COMPLETION`/`FI_THREAD_DOMAIN`
-//! equivalents of ucx-rs's `MtWorker`), each one will state in its SAFETY
-//! docs which promise it keeps and why.
+//! that at its own audited boundary, not through safe code here. Each
+//! wrapper that does cross threads states in its SAFETY docs which
+//! promise it keeps and why. There are two, both gated on the domain's
+//! GRANTED threading being `FI_THREAD_SAFE` (checked at runtime,
+//! [`Domain::threading`]):
 //!
-//! The first such type is [`ProgressHandle`] ([`progress`], #11): a
-//! `Send` handle that can only call `fi_cntr_read`, handed out by
-//! [`Domain::progress_handle`] only when the domain's GRANTED threading
-//! is `FI_THREAD_SAFE` (checked at runtime, [`Domain::threading`]). It is
-//! how a background thread drives progress for a passive target under
-//! `FI_PROGRESS_MANUAL`. The hints that request the grant are
-//! [`Hints`] ([`hints`]); the granted values are read back on [`Info`].
+//! - [`ProgressHandle`] ([`progress`], #11): a `Send`, not `Sync`,
+//!   handle that can only call `fi_cntr_read`, handed out by
+//!   [`Domain::progress_handle`]. It is how a background thread drives
+//!   progress for a passive target under `FI_PROGRESS_MANUAL` while
+//!   the rest of the stack stays raw.
+//! - [`SafeDomain`] ([`safe`], #17): takes a `Domain` by value, refuses
+//!   any other grant, and opens `Send + Sync` AV, CQ, counter and
+//!   endpoint handles ([`SafeAv`], [`SafeCq`], [`SafeCntr`],
+//!   [`SafeEp`]) for programs where several threads post, read and
+//!   progress concurrently.
+//!
+//! The hints that request the grant are [`Hints`] ([`hints`]); the
+//! granted values are read back on [`Info`].
 //!
 //! The pins are executable documentation. These doctests fail to compile
 //! for exactly one reason: the pin holds.
@@ -90,8 +97,9 @@
 //!
 //! ```compile_fail
 //! // Domain is pinned !Send too: even a domain whose granted threading
-//! // is FI_THREAD_SAFE does not move through safe code; the one Send
-//! // type is the read-only ProgressHandle (src/progress.rs).
+//! // is FI_THREAD_SAFE does not move through safe code as a raw Domain;
+//! // it crosses threads only inside a SafeDomain (src/safe.rs), and its
+//! // counters through the read-only ProgressHandle (src/progress.rs).
 //! use libfabric_rs::domain::Domain;
 //! fn assert_send<T: Send>() {}
 //! assert_send::<Domain<'static>>();
@@ -310,8 +318,11 @@ pub mod info;
 pub mod mr;
 pub mod progress;
 pub mod rma;
+pub mod safe;
 pub mod sep;
 pub mod srx;
+
+mod gate;
 
 #[cfg(test)]
 mod threading_assert;
@@ -335,5 +346,6 @@ pub use hints::{Hints, MsgOrder, OpFlags, Progress, Threading};
 pub use info::{FabricInfo, Info, MrMode};
 pub use mr::{Mr, MrAccess, MrAttr, MrEp};
 pub use progress::ProgressHandle;
+pub use safe::{NotThreadSafe, SafeAv, SafeCntr, SafeCq, SafeDomain, SafeEp};
 pub use sep::{rx_addr, ScalableEp, SepRx, SepTx};
 pub use srx::Srx;

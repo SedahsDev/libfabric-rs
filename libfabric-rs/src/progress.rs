@@ -15,12 +15,15 @@
 //! compute window, and with a target thread calling `fi_cntr_read`
 //! every 100 µs it completed in about 200 µs.
 //!
-//! Every handle in this crate is pinned `!Send + !Sync`, so a
+//! Every raw handle in this crate is pinned `!Send + !Sync`, so a
 //! background thread cannot call `fi_cntr_read` through the [`Cntr`]
-//! itself. [`ProgressHandle`] is the one `Send` type: it can do exactly
-//! one thing (read the counter, which drives provider progress), and
-//! it exists only when the domain's GRANTED threading model is
-//! `FI_THREAD_SAFE`.
+//! itself. [`ProgressHandle`] is the `Send` handle for a raw stack: it
+//! can do exactly one thing (read the counter, which drives provider
+//! progress), and it exists only when the domain's GRANTED threading
+//! model is `FI_THREAD_SAFE`. (A program that wraps its domain in a
+//! [`SafeDomain`](crate::safe::SafeDomain) instead gets `Sync`
+//! counters, [`SafeCntr`](crate::safe::SafeCntr), and needs no
+//! `ProgressHandle`.)
 //!
 //! # Why a counter and not a CQ
 //!
@@ -109,6 +112,7 @@
 
 use crate::cntr::Cntr;
 use crate::domain::Domain;
+use crate::gate::CloseGate;
 use crate::hints::Threading;
 use std::marker::PhantomData;
 
@@ -131,6 +135,14 @@ use std::marker::PhantomData;
 pub struct ProgressHandle<'c> {
     /// The counter's `fid_cntr`. Only ever passed to `fi_cntr_read`.
     cntr: *mut fi_sys::bindings::fid_cntr,
+    /// The counter's close gate ([`crate::gate`]), an `Arc` clone held
+    /// shared across each `fi_cntr_read`: an endpoint bound to the
+    /// counter cannot be brought up or closed while a progress call
+    /// walks its list. A clone, not a pointer into the `Cntr`, so a
+    /// move of the counter after a lifetime extension does not dangle
+    /// it. The `fid_cntr` above still requires the counter itself not
+    /// to move; the `'c` borrow enforces that in safe code.
+    gate: CloseGate,
     /// The borrow of the [`Cntr`]: the handle cannot outlive the
     /// counter, and therefore not its domain or fabric either (the
     /// `Cntr` borrows its `Domain`, which borrows its `Fabric`).
@@ -152,7 +164,9 @@ pub struct ProgressHandle<'c> {
 //    restriction." In 1.22 util terms: a SAFE domain's endpoints get a
 //    real `ep->lock` (prov/util/src/util_ep.c installs OFI_LOCK_NOOP for
 //    every other model), its CQs a real `cq_lock` (util_cq.c: NOOP for
-//    DOMAIN/COMPLETION), its counters a real `ep_list_lock`.
+//    DOMAIN/COMPLETION), its counters a real `ep_list_lock` (which
+//    orders a counter's endpoint list, not the listed endpoints' close:
+//    point 3).
 // 2. What `fi_cntr_read` reaches stays inside that SAFE domain. The
 //    1.22 providers differ in HOW a counter read progresses:
 //    - shm and rxm counters install the util `ofi_cntr_progress`
@@ -175,7 +189,8 @@ pub struct ProgressHandle<'c> {
 //    binds and enables on `tcp` and `shm`, `probes/progress_probes.md`
 //    S3), so THIS CRATE does: every bind it performs refuses an object
 //    of another domain with -FI_EINVAL before the libfabric bind call.
-//    `Domain::endpoint*` (via `ep_bring_up`) and the SEP AV and
+//    `Domain::endpoint*` (via `ep_bring_up`; `SafeDomain::endpoint*`
+//    delegates to them) and the SEP AV and
 //    context CQ binds refuse a foreign AV, CQ, counter or srx before
 //    `fi_ep_bind` (`Domain::check_same_domain`); `Mr::bind_ep` refuses
 //    a foreign endpoint before `fi_mr_bind` (`ensure_same_domain`; not
@@ -191,17 +206,30 @@ pub struct ProgressHandle<'c> {
 // 3. The handle BORROWS the counter (`'c`), and the borrow chain
 //    `Cntr<'d>` -> `Domain<'f>` -> `Fabric` means none of the three can
 //    be closed while the handle lives, so the fid is never dangling.
-//    Endpoints bound to the counter may close while the handle lives
-//    (they borrow the counter too, shared); 1.22 `ofi_endpoint_close`
-//    unlinks the endpoint from the counter's `ep_list` under the same
-//    `ep_list_lock` that `ofi_cntr_progress` holds across its walk, a
-//    real lock on a SAFE domain. A scoped thread or a leaked counter
-//    (module docs) is the only way to put the handle on another thread.
+//    Endpoints bound to the counter may be built and closed on the
+//    owner thread while the handle progresses (they borrow the counter
+//    too, shared), and libfabric 1.22 does NOT order that: the
+//    `ep_list_lock` `ofi_cntr_progress` holds across its walk
+//    (util_cntr.c:281-294) orders the list only, while rxm closes an
+//    endpoint's `msg_cq` (prov/rxm/src/rxm_ep.c:1236-1243) before
+//    `ofi_endpoint_close` unlinks it (rxm_ep.c:1267,
+//    util_ep.c:270-301), and `fi_ep_bind` links it (util_ep.c:160)
+//    before `fi_enable` opens that `msg_cq` (rxm_ep.c:1571); a walk in
+//    either window runs `rxm_ep_do_progress` on a freed or NULL
+//    `msg_cq` (rxm_cq.c:1813; reproduced as a SIGSEGV on main by
+//    `progress_handle_survives_endpoint_close`). This crate orders it:
+//    `progress` holds the counter's close gate shared across the
+//    `fi_cntr_read`, and every endpoint holds the gates of the counters
+//    it binds exclusive across its bring-up and its close (src/gate.rs).
+//    A scoped thread or a leaked counter (module docs) is the only way
+//    to put the handle on another thread.
 // 4. The handle only ever calls `fi_cntr_read`: read-only progress. It
-//    consumes no completion (no CQ access), posts nothing and touches
-//    no Rust-side state: `Cntr` and `Domain` keep no mutable Rust state
-//    a second thread could race on. Buffers the provider writes during
-//    that progress (RMA read results, receive buffers) are already
+//    consumes no completion (no CQ access), posts nothing, and the only
+//    Rust-side state it touches is the counter's close gate, a
+//    `std::sync::RwLock<()>` (point 3): `Cntr` and `Domain` keep no
+//    other mutable Rust state a second thread could race on. Buffers
+//    the provider writes during that progress (RMA read results,
+//    receive buffers) are already
 //    provider-owned until the owner READS their completion (each data
 //    operation's unsafe CONTRACT), and under FI_THREAD_SAFE that read is
 //    serialized after the progress call that filled them, which is the
@@ -227,11 +255,13 @@ impl ProgressHandle<'_> {
     /// operations bound to it, and the owning thread reads it the usual
     /// way.
     pub fn progress(&self) -> u64 {
+        let _shared = self.gate.enter();
         // SAFETY: `self.cntr` is the live counter handle (borrowed for
         // 'c, so not closed); the call only reads counter state and runs
         // provider progress, which the FI_THREAD_SAFE grant checked at
-        // construction serializes against every other thread (see the
-        // `unsafe impl Send` above).
+        // construction serializes against every other thread, and the
+        // gate held above keeps every endpoint on the counter's list
+        // fully built until it returns (see the `unsafe impl Send`).
         unsafe { fi_sys::bindings::fi_shim_cntr_read(self.cntr) }
     }
 }
@@ -276,6 +306,7 @@ impl<'d> Domain<'d> {
         }
         Some(ProgressHandle {
             cntr: cntr.as_raw(),
+            gate: cntr.gate().clone(),
             _cntr: PhantomData,
         })
     }
@@ -603,6 +634,97 @@ mod tests {
         let tx = sep.tx_context(0, &tx_b).expect("same-domain tx ctx");
         let rx = sep.rx_context(0, &rx_b).expect("same-domain rx ctx");
         drop((tx, rx));
+    }
+
+    /// Child body (minor note 4 of the PR #18 gate): a `ProgressHandle`
+    /// progresses a raw SAFE `tcp;ofi_rxm` counter from a scoped thread
+    /// while the owning thread drops (and, the next round, builds) a
+    /// raw endpoint bound to that counter. The raw `Ep` is `!Send`, but
+    /// it never leaves the owner thread: this compiles on main. Same
+    /// rxm window as `safe::tests::ep_drop_race_body`
+    /// (prov/rxm/src/rxm_ep.c:1236-1267, prov/util/src/util_cntr.c:281-294).
+    #[test]
+    #[ignore = "child process of progress_handle_survives_endpoint_close"]
+    fn race_child_progress_handle_vs_ep_close() {
+        use crate::av::{Av, AvAttr};
+        use crate::cntr::CntrBind;
+        use crate::cq::{Cq, CqAttr, CqFormat};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        if !crate::testing::in_race_child() {
+            eprintln!("race body: run only as a child (testing::run_child)");
+            return;
+        }
+        let caps = (fi_sys::bindings::FI_MSG
+            | fi_sys::bindings::FI_TAGGED
+            | fi_sys::bindings::FI_RMA
+            | fi_sys::bindings::FI_ATOMICS) as u64;
+        let list = FabricInfo::get_with_hints(
+            &Hints::new()
+                .caps(caps)
+                .ep_type(fi_sys::bindings::fi_ep_type::FI_EP_RDM)
+                .provider("tcp;ofi_rxm")
+                .threading(Threading::Safe),
+        )
+        .expect("tcp;ofi_rxm fi_getinfo");
+        let info = list.first();
+        let fabric = Fabric::new(&info).expect("fi_fabric");
+        let domain = Domain::new(&fabric, &info).expect("fi_domain");
+        let av = Av::new(&domain, &AvAttr::new()).expect("av");
+        let tx = Cq::new(&domain, &CqAttr::new(CqFormat::Tagged)).expect("tx cq");
+        let rx = Cq::new(&domain, &CqAttr::new(CqFormat::Tagged)).expect("rx cq");
+        let cntr = domain.cntr_open(&CntrAttr::new()).expect("cntr");
+        for round in 0..200 {
+            let handle = domain.progress_handle(&cntr).expect("SAFE handle");
+            let stop = AtomicBool::new(false);
+            let calls = AtomicU64::new(0);
+            std::thread::scope(|s| {
+                let (stop, calls) = (&stop, &calls);
+                s.spawn(move || {
+                    let handle = handle;
+                    while !stop.load(Ordering::Acquire) {
+                        let _ = handle.progress();
+                        calls.fetch_add(1, Ordering::Release);
+                    }
+                });
+                while calls.load(Ordering::Acquire) < 4 {
+                    std::hint::spin_loop();
+                }
+                let ep = domain
+                    .endpoint_cntr_with(
+                        &info,
+                        &av,
+                        &tx,
+                        &rx,
+                        &cntr,
+                        CntrBind::SEND | CntrBind::WRITE | CntrBind::READ,
+                        &cntr,
+                        CntrBind::RECV,
+                    )
+                    .expect("raw SAFE endpoint");
+                drop(ep);
+                stop.store(true, Ordering::Release);
+            });
+            if round % 50 == 0 {
+                eprintln!(
+                    "round {round}: {} racing calls",
+                    calls.load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
+
+    /// Minor note 4 of the PR #18 gate, a pre-existing hole in the
+    /// `Send` `ProgressHandle`: an endpoint bound to the handle's
+    /// counter, built and closed on the owner thread while the handle
+    /// progresses on another, must not be a use-after-free. Child
+    /// process, so a SIGSEGV is a test failure.
+    #[test]
+    fn progress_handle_survives_endpoint_close() {
+        crate::testing::run_child(
+            "progress::tests::race_child_progress_handle_vs_ep_close",
+            std::time::Duration::from_secs(120),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// End to end on a real domain: `tcp;ofi_rxm` grants
