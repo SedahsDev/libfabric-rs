@@ -15,12 +15,15 @@
 //! compute window, and with a target thread calling `fi_cntr_read`
 //! every 100 µs it completed in about 200 µs.
 //!
-//! Every handle in this crate is pinned `!Send + !Sync`, so a
+//! Every raw handle in this crate is pinned `!Send + !Sync`, so a
 //! background thread cannot call `fi_cntr_read` through the [`Cntr`]
-//! itself. [`ProgressHandle`] is the one `Send` type: it can do exactly
-//! one thing (read the counter, which drives provider progress), and
-//! it exists only when the domain's GRANTED threading model is
-//! `FI_THREAD_SAFE`.
+//! itself. [`ProgressHandle`] is the `Send` handle for a raw stack: it
+//! can do exactly one thing (read the counter, which drives provider
+//! progress), and it exists only when the domain's GRANTED threading
+//! model is `FI_THREAD_SAFE`. (A program that wraps its domain in a
+//! [`SafeDomain`](crate::safe::SafeDomain) instead gets `Sync`
+//! counters, [`SafeCntr`](crate::safe::SafeCntr), and needs no
+//! `ProgressHandle`.)
 //!
 //! # Why a counter and not a CQ
 //!
@@ -175,7 +178,8 @@ pub struct ProgressHandle<'c> {
 //    binds and enables on `tcp` and `shm`, `probes/progress_probes.md`
 //    S3), so THIS CRATE does: every bind it performs refuses an object
 //    of another domain with -FI_EINVAL before the libfabric bind call.
-//    `Domain::endpoint*` (via `ep_bring_up`) and the SEP AV and
+//    `Domain::endpoint*` (via `ep_bring_up`; `SafeDomain::endpoint*`
+//    delegates to them) and the SEP AV and
 //    context CQ binds refuse a foreign AV, CQ, counter or srx before
 //    `fi_ep_bind` (`Domain::check_same_domain`); `Mr::bind_ep` refuses
 //    a foreign endpoint before `fi_mr_bind` (`ensure_same_domain`; not
