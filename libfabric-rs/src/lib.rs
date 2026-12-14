@@ -322,6 +322,8 @@ pub mod safe;
 pub mod sep;
 pub mod srx;
 
+mod gate;
+
 #[cfg(test)]
 mod threading_assert;
 

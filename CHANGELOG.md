@@ -45,12 +45,64 @@
   `wait_on_a_wait_none_counter_is_refused`, the grant decision on every
   `Threading` value, and four `compile_fail` doctests with error codes.
 
+### Fixed (gate round 2: close and bring-up races)
+
+- **Dropping or building an endpoint while another thread reads its
+  CQ or counter was a use-after-free in safe code** (grok-4.7 gate on
+  e62a5f4). 1.22.0 rxm closes an endpoint's internal `msg_cq`
+  (`rxm_ep.c:1236-1243`) before `ofi_endpoint_close` takes it off its
+  CQs' and counters' lists (`rxm_ep.c:1267`, `util_ep.c:270-301`), and
+  `fi_ep_bind` links it (`util_ep.c:67`, `160`) before `fi_enable`
+  opens that `msg_cq` (`rxm_ep.c:1571`); the list walk of a concurrent
+  `fi_cq_read` / `fi_cntr_read` (`util_cq.c:516-529`,
+  `util_cntr.c:281-294`) then runs `rxm_ep_do_progress` on a freed or
+  NULL CQ. The `ep_list_lock` the old SAFETY text cited orders the list
+  only. New **close gates** (`src/gate.rs`): every `Av`, `Cq` and
+  `Cntr` carries a `RwLock<()>`; every `SafeAv`/`SafeCq`/`SafeCntr`
+  method and `ProgressHandle::progress` hold it shared for the libfabric
+  call; every endpoint holds the gates of the AV/CQs/counters it binds
+  exclusive across its bring-up (`fi_ep_bind`..`fi_enable`, and the
+  failure-path close) and its `fi_close`, in address order. Per object,
+  not per domain: endpoint data operations take no gate. The lock is an
+  `Arc`, not a field the endpoint points into: openshmem-rs moves the
+  bound `Av`/`Cq`/`Cntr` after a lifetime transmute (`Box::leak`), and
+  a raw pointer into the moved value deadlocked `Drop` on a garbage
+  futex.
+- **The same window in the pre-existing `Send` `ProgressHandle`** (gate
+  minor note 4): an endpoint built or dropped on the owner thread while
+  a `ProgressHandle` progresses its counter crashed the same way on
+  main. Covered by the same gates; its SAFETY point 3 no longer cites
+  `ep_list_lock`.
+- **`SafeCntr::wait` waits in slices** of at most 10 ms, each holding
+  the counter's gate, and keeps going while a slice times out before the
+  caller's timeout does, so a waiter holds up an endpoint close on that
+  counter for at most one slice.
+- **Tests (child processes, `testing::run_child`, so a SIGSEGV fails
+  the test instead of the harness):**
+  `safe_ep_drop_while_its_cq_is_read`,
+  `safe_ep_drop_while_its_cntr_progresses`,
+  `safe_ep_bring_up_while_its_cq_is_read`,
+  `progress_handle_survives_endpoint_close` (each died with SIGSEGV in
+  round 0 on 20/20 runs of e62a5f4; pass with the gates), and
+  `safe_ep_churn_while_its_av_inserts` (shm AV-insert smoke; did not
+  fail on e62a5f4, kept as the AV gate's concurrency check), plus two
+  `gate` unit tests.
+- **Bench:** `bench/src/bin/close_gate.rs`, the multi-thread A/B of the
+  gate's cost (and of a domain-wide lock's) on real `SafeCq` reads and
+  `SafeEp` posts.
+- **Docs:** the module docs say what a counter's wait object does on
+  plain tcp (anything but `FI_WAIT_NONE`/`FI_WAIT_FD` starts tcp's
+  progress thread, `xnet_cq.c:477-488`) and that `SafeCntr` keeps the
+  REQUESTED wait object; the acceptance test no longer says the writes
+  complete "only" through the progress threads (`rxm_rma.c:235-237`).
+
 ### Changed (docs)
 
 - `Domain`, `Cntr`, `progress` module, crate threading section,
   `threading_assert.rs` and README no longer say a per-model wrapper is
   future work or that `ProgressHandle` is the crate's one `Send` type.
-  `ProgressHandle` itself is unchanged (`Send`, not `Sync`).
+  `ProgressHandle` stays `Send`, not `Sync`; its `progress` now also
+  holds the counter's close gate (Fixed, above).
 
 ## v0.1.0-dev — #14: same-domain check on `Mr::bind_ep`, ProgressHandle SAFETY wording for tcp
 

@@ -47,6 +47,7 @@
 
 use crate::domain::Domain;
 use crate::error::{check, Error};
+use crate::gate::CloseGate;
 use std::marker::PhantomData;
 
 /// Which events a counter counts (`enum fi_cntr_events`).
@@ -250,6 +251,10 @@ pub struct Cntr<'d> {
     /// counter from another domain, whose threading grant it has not
     /// checked.
     domain: *const fi_sys::bindings::fid_domain,
+    /// The close gate ([`crate::gate`]): shared by every cross-thread
+    /// call on this counter, exclusive across the bring-up and close of
+    /// each endpoint bound to it.
+    gate: CloseGate,
     _domain: PhantomData<&'d Domain<'d>>,
 }
 
@@ -280,6 +285,7 @@ impl<'d> Domain<'d> {
         Ok(Cntr {
             fid,
             domain: self.as_ptr(),
+            gate: CloseGate::new(),
             _domain: PhantomData,
         })
     }
@@ -367,6 +373,11 @@ impl Cntr<'_> {
     /// The domain this counter was opened on (identity comparison only).
     pub(crate) fn domain_ptr(&self) -> *const fi_sys::bindings::fid_domain {
         self.domain
+    }
+
+    /// This counter's close gate ([`crate::gate`]).
+    pub(crate) fn gate(&self) -> &CloseGate {
+        &self.gate
     }
 }
 

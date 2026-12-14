@@ -95,6 +95,58 @@ where
     );
 }
 
+/// The environment variable that marks a child-process run of a
+/// `#[ignore]`d race body ([`run_child`]). A race body called without
+/// it returns at once, so `cargo test -- --ignored` stays harmless.
+pub(crate) const RACE_CHILD: &str = "LIBFABRIC_RS_RACE_CHILD";
+
+/// True inside a [`run_child`] child process.
+pub(crate) fn in_race_child() -> bool {
+    std::env::var_os(RACE_CHILD).is_some()
+}
+
+/// Run the `#[ignore]`d unit test `name` (full path, e.g.
+/// `safe::tests::race_child_ep_drop_vs_cq_read`) of THIS test binary
+/// in a child process (`current_exe` re-spawn, `--exact --ignored`),
+/// so a use-after-free that kills the process with SIGSEGV is reported
+/// as a failed parent test instead of killing the harness. Bounded:
+/// the child is killed after `limit`. Returns `Err` with the reason
+/// (signal, exit code, or timeout) when the child did not pass.
+pub(crate) fn run_child(name: &str, limit: std::time::Duration) -> Result<(), String> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Instant;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut child = std::process::Command::new(exe)
+        .args([
+            name,
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(RACE_CHILD, "1")
+        .spawn()
+        .map_err(|e| format!("spawn {name}: {e}"))?;
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait().map_err(|e| format!("wait {name}: {e}"))? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => {
+                return Err(match status.signal() {
+                    Some(sig) => format!("child {name} killed by signal {sig}"),
+                    None => format!("child {name} failed: {status}"),
+                })
+            }
+            None if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("child {name} ran past {limit:?} (killed)"));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+}
+
 fn try_stack<F>(info: &Info<'_>, av_attr: &AvAttr, f: &mut F) -> Result<(), Error>
 where
     F: FnMut(&Domain<'_>, &Av<'_>, &Cq<'_>, &Cq<'_>, &Ep<'_, '_, '_, '_, '_, '_, '_>),

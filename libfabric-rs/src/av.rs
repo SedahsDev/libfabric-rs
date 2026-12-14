@@ -10,6 +10,7 @@
 
 use crate::domain::Domain;
 use crate::error::{check, Error};
+use crate::gate::CloseGate;
 use std::ffi::c_char;
 use std::marker::PhantomData;
 
@@ -132,6 +133,10 @@ pub struct Av<'d> {
     /// AV from another domain (`-FI_EINVAL`, see
     /// [`Domain::progress_handle`](crate::domain::Domain::progress_handle)).
     domain: *const fi_sys::bindings::fid_domain,
+    /// The close gate ([`crate::gate`]): shared by every cross-thread
+    /// call on this AV, exclusive across the bring-up and close of
+    /// each endpoint bound to it.
+    gate: CloseGate,
     _domain: PhantomData<&'d Domain<'d>>,
 }
 
@@ -157,6 +162,7 @@ impl<'d> Av<'d> {
         Ok(Av {
             fid,
             domain: domain.as_ptr(),
+            gate: CloseGate::new(),
             _domain: PhantomData,
         })
     }
@@ -291,6 +297,11 @@ impl<'d> Av<'d> {
     /// The domain this AV was opened on (identity comparison only).
     pub(crate) fn domain_ptr(&self) -> *const fi_sys::bindings::fid_domain {
         self.domain
+    }
+
+    /// This AV's close gate ([`crate::gate`]).
+    pub(crate) fn gate(&self) -> &CloseGate {
+        &self.gate
     }
 }
 
