@@ -1,6 +1,6 @@
 # PROJECT CHARTER: libfabric-rs — the libfabric equivalent of ucx-rs, born LLM-generated
 
-Owner: ShadesFox (veto power only) · Executor: Kurisu + agent pipeline (total autonomy)
+Owner: SedahsDev (veto power only) · Executor: Kurisu + agent pipeline (total autonomy)
 Charter date: 2026-11-29 · Status: awaiting owner GO
 
 ## Mission

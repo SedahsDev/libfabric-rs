@@ -36,7 +36,7 @@
 //! This project is **born LLM-generated** (see `CHARTER.md` in the
 //! repository root): every commit, every review and every merge in this
 //! repository is agent work under the SedahsDev pipeline; nothing
-//! human-written ships. The owner (ShadesFox) holds veto power and
+//! human-written ships. The owner (SedahsDev) holds veto power and
 //! reviews campaign summaries. The charter — architecture principles,
 //! threading discipline, test/CI baseline and the v1 done line — is the
 //! single authoritative document this crate answers to. When code and
